@@ -1,0 +1,6 @@
+{
+  "name": "VS Command Center",
+  "description": "Modulare Medien-Suite für Audio/Video-Konvertierung, Audio-Editing, Bildkonvertierung, YouTube-Downloads und Anime4K Video-Upscaling.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
