@@ -181,6 +181,8 @@ export function YoutubeDownloaderTab() {
 
         let prevBytes = 0;
         let prevTime = Date.now();
+        let smoothedSpeed = 0;
+        let lastProgressAt = Date.now();
         let ready = false;
 
         while (!ac.signal.aborted) {
@@ -189,10 +191,20 @@ export function YoutubeDownloaderTab() {
 
           const st = await commandAdapter.getYoutubeJobStatus(serverJobId);
           const now = Date.now();
-          const dt = Math.max(0.2, (now - prevTime) / 1000);
+          const dt = Math.max(0.25, (now - prevTime) / 1000);
           const delta = Math.max(0, st.downloadedBytes - prevBytes);
-          const speedBps =
-            st.status === 'downloading' && delta > 0 ? delta / dt : 0;
+          if (st.status === 'downloading') {
+            if (delta > 0) {
+              lastProgressAt = now;
+              const instant = delta / dt;
+              smoothedSpeed = smoothedSpeed > 0 ? smoothedSpeed * 0.55 + instant * 0.45 : instant;
+            } else if (now - lastProgressAt > 2500) {
+              smoothedSpeed = 0;
+            }
+          } else {
+            smoothedSpeed = 0;
+          }
+          const speedBps = smoothedSpeed;
           prevBytes = st.downloadedBytes;
           prevTime = now;
 
@@ -891,8 +903,10 @@ export function YoutubeDownloaderTab() {
                       thumbnailUrl: info.thumbnailUrl,
                       mode: 'video',
                       itag: bestVideoWithAudio?.itag,
-                      mux: bestVideoWithAudio?.needsMux,
-                      qualityText: bestVideoWithAudio?.label || 'Bestes Video + Audio (MP4)',
+                      mux: bestVideoWithAudio ? !bestVideoWithAudio.hasAudio || Boolean(bestVideoWithAudio.needsMux) : true,
+                      qualityText: bestVideoWithAudio?.hasAudio
+                        ? bestVideoWithAudio.label
+                        : `${bestVideoWithAudio?.qualityLabel || 'Bestes'} · Video + Audio (MP4)`,
                     });
                   }}
                   className="inline-flex flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-zinc-950 px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-zinc-800 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
@@ -926,6 +940,12 @@ export function YoutubeDownloaderTab() {
                   Original
                 </a>
               </div>
+
+              {info.ffmpegAvailable === false && (
+                <div className="rounded-lg border border-amber-300 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-800 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-300">
+                  Hinweis: FFmpeg wurde auf diesem System aktuell nicht erkannt. Video + Audio Kombinations-Streams sind dadurch vorübergehend deaktiviert.
+                </div>
+              )}
             </div>
           </div>
 
@@ -955,7 +975,7 @@ export function YoutubeDownloaderTab() {
                       </p>
                       <p className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
                         itag {fmt.itag}
-                        {fmt.needsMux ? ' · FFmpeg Audio-Mux' : ''}
+                        {fmt.needsMux ? ' · Video + Audio beim Download zusammengeführt' : ''}
                         {fmt.approxSizeBytes ? ` · ~${formatBytes(fmt.approxSizeBytes)}` : ''}
                       </p>
                     </div>

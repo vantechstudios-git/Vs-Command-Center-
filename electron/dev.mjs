@@ -19,7 +19,7 @@ function resolveElectronBinary() {
     // not installed
   }
   console.error(
-    '[Electron Dev] Paket "electron" fehlt. Bitte zuerst ausführen: npm install -D electron electron-builder',
+    '[Electron Dev] Paket "electron" fehlt. Bitte zuerst ausführen: npm install',
   );
   process.exit(1);
 }

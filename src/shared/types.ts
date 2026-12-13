@@ -105,6 +105,7 @@ export interface YoutubeVideoInfo {
   durationSeconds: number;
   thumbnailUrl: string;
   viewCount: string;
+  ffmpegAvailable?: boolean;
   formats: YoutubeFormatOption[];
 }
 
@@ -178,12 +179,53 @@ export type TransitionType =
   | 'none'
   | 'fade'
   | 'fadeblack'
+  | 'fadewhite'
+  | 'dissolve'
+  | 'hblur'
+  | 'fadegrays'
+  | 'slideleft'
+  | 'slideright'
+  | 'slideup'
+  | 'slidedown'
+  | 'smoothleft'
+  | 'smoothright'
+  | 'coverleft'
+  | 'coverright'
+  | 'revealleft'
   | 'wipeleft'
   | 'wiperight'
-  | 'slideleft'
-  | 'slideup'
-  | 'smoothleft'
-  | 'circleopen';
+  | 'wipeup'
+  | 'wipedown'
+  | 'diagtl'
+  | 'diagbr'
+  | 'circleopen'
+  | 'circleclose'
+  | 'horzopen'
+  | 'vertopen'
+  | 'radial'
+  | 'zoomin'
+  | 'pixelize'
+  | 'squeezeh'
+  | 'squeezev'
+  | 'hlwind'
+  | 'hrwind';
+
+export type ClipMotionAnimation =
+  | 'none'
+  | 'fly-left'
+  | 'fly-right'
+  | 'fly-top'
+  | 'fly-bottom'
+  | 'slide-fade-left'
+  | 'slide-fade-right'
+  | 'slide-fade-up'
+  | 'slide-fade-down'
+  | 'zoom-in'
+  | 'zoom-out'
+  | 'pop-bounce'
+  | 'drop-in'
+  | 'spin-in'
+  | 'fade';
 
 export type PopupAnimation = 'pop' | 'slide-up' | 'fade' | 'zoom-pulse' | 'typewriter';
 
@@ -219,11 +261,16 @@ export interface EditorClipSpec {
   volume: number; // 0 to 2.0
   muted: boolean;
   opacity: number; // 0.1 to 1.0
-  scalePct: number; // 20 to 100
-  xPct: number; // 0 to 100 (center X)
-  yPct: number; // 0 to 100 (center Y)
+  scalePct: number; // 10 to 300
+  xPct: number; // -100 to 200 (center X)
+  yPct: number; // -100 to 200 (center Y)
+  rotationDeg?: number; // -180 to 180
   transitionOut: TransitionType;
   transitionDuration: number; // seconds, 0.15 to 2.5
+  animIn?: ClipMotionAnimation;
+  animInDuration?: number; // seconds, 0.15 to 2.0
+  animOut?: ClipMotionAnimation;
+  animOutDuration?: number; // seconds, 0.15 to 2.0
 }
 
 export interface EditorAudioClipSpec {

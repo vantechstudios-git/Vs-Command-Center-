@@ -13,11 +13,78 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {pipeline as streamPipeline} from 'node:stream/promises';
+import {createRequire} from 'node:module';
 import 'dotenv/config';
 import {generateProceduralTexture, processUploadedImageToTexture} from './server/textureEngine';
 
 const execFileAsync = promisify(execFile);
-const ytdl = new Ytdl();
+const nodeRequire = createRequire(import.meta.url);
+const ytdl = new Ytdl({timeoutMs: 12_000});
+
+const CLIENT_USER_AGENTS: Record<string, string> = {
+  visionos:
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
+  web_embedded:
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)',
+  tv: 'Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1',
+  mweb: 'Mozilla/5.0 (iPad; CPU OS 16_7_10 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1,gzip(gfe)',
+  web_creator:
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36',
+  web_music:
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36',
+};
+
+let resolvedFfmpegBin = 'ffmpeg';
+let resolvedFfprobeBin = 'ffprobe';
+
+function normalizeAsarUnpacked(binPath: string): string {
+  return binPath.replace(/app\.asar([\\/])/g, 'app.asar.unpacked$1');
+}
+
+function getBundledFfmpegPath(): string | null {
+  try {
+    const p = nodeRequire('ffmpeg-static') as unknown;
+    return typeof p === 'string' && p.length > 0 ? p : null;
+  } catch {
+    return null;
+  }
+}
+
+function getBundledFfprobePath(): string | null {
+  try {
+    const mod = nodeRequire('ffprobe-static') as {path?: unknown} | null;
+    return mod && typeof mod.path === 'string' && mod.path.length > 0 ? mod.path : null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveBinaryPath(
+  envVarName: string,
+  bundledGetter: () => string | null,
+  systemFallback: string,
+): Promise<{bin: string; available: boolean}> {
+  const candidates: string[] = [];
+  const fromEnv = process.env[envVarName]?.trim();
+  if (fromEnv) candidates.push(fromEnv);
+
+  const bundled = bundledGetter();
+  if (bundled) {
+    const unpacked = normalizeAsarUnpacked(bundled);
+    if (fs.existsSync(unpacked)) candidates.push(unpacked);
+    if (unpacked !== bundled && fs.existsSync(bundled)) candidates.push(bundled);
+    if (candidates.length === 0) candidates.push(unpacked);
+  }
+
+  candidates.push(systemFallback);
+
+  for (const candidate of candidates) {
+    if (await checkBinary(candidate, ['-version'])) {
+      return {bin: candidate, available: true};
+    }
+  }
+  return {bin: systemFallback, available: false};
+}
 
 const WORK_DIR = path.join(os.tmpdir(), 'vs-command-center');
 const UPLOAD_DIR = path.join(WORK_DIR, 'uploads');
@@ -69,7 +136,7 @@ setInterval(async () => {
 
 function runFfmpeg(args: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
-    const proc = spawn('ffmpeg', args, {shell: false, stdio: ['ignore', 'pipe', 'pipe']});
+    const proc = spawn(resolvedFfmpegBin, args, {shell: false, stdio: ['ignore', 'pipe', 'pipe']});
     let stderr = '';
     proc.stderr.on('data', (chunk: Buffer) => {
       stderr += chunk.toString();
@@ -200,12 +267,32 @@ const videoEditSchema = z.object({
     volume: z.coerce.number().min(0).max(2).default(1),
     muted: z.boolean().default(false),
     opacity: z.coerce.number().min(0.1).max(1).default(1),
-    scalePct: z.coerce.number().min(20).max(100).default(100),
-    xPct: z.coerce.number().min(0).max(100).default(50),
-    yPct: z.coerce.number().min(0).max(100).default(50),
-    transitionOut: z.enum(['none', 'fade', 'fadeblack', 'wipeleft', 'wiperight', 'slideleft', 'slideup', 'smoothleft', 'circleopen']).default('fade'),
+    scalePct: z.coerce.number().min(10).max(300).default(100),
+    xPct: z.coerce.number().min(-100).max(200).default(50),
+    yPct: z.coerce.number().min(-100).max(200).default(50),
+    rotationDeg: z.coerce.number().min(-180).max(180).default(0),
+    transitionOut: z.enum([
+      'none', 'fade', 'fadeblack', 'fadewhite', 'dissolve', 'hblur', 'fadegrays',
+      'slideleft', 'slideright', 'slideup', 'slidedown', 'smoothleft', 'smoothright',
+      'coverleft', 'coverright', 'revealleft',
+      'wipeleft', 'wiperight', 'wipeup', 'wipedown', 'diagtl', 'diagbr',
+      'circleopen', 'circleclose', 'horzopen', 'vertopen', 'radial',
+      'zoomin', 'pixelize', 'squeezeh', 'squeezev', 'hlwind', 'hrwind',
+    ]).default('fade'),
     transitionDuration: z.coerce.number().min(0.1).max(2.5).default(0.5),
-  })).max(40).default([]),
+    animIn: z.enum([
+      'none', 'fly-left', 'fly-right', 'fly-top', 'fly-bottom',
+      'slide-fade-left', 'slide-fade-right', 'slide-fade-up', 'slide-fade-down',
+      'zoom-in', 'zoom-out', 'pop-bounce', 'drop-in', 'spin-in', 'fade',
+    ]).default('none'),
+    animInDuration: z.coerce.number().min(0.1).max(2.5).default(0.5),
+    animOut: z.enum([
+      'none', 'fly-left', 'fly-right', 'fly-top', 'fly-bottom',
+      'slide-fade-left', 'slide-fade-right', 'slide-fade-up', 'slide-fade-down',
+      'zoom-in', 'zoom-out', 'pop-bounce', 'drop-in', 'spin-in', 'fade',
+    ]).default('none'),
+    animOutDuration: z.coerce.number().min(0.1).max(2.5).default(0.5),
+  })).max(80).default([]),
   audioClips: z.array(z.object({
     id: z.string(),
     trackId: z.string(),
@@ -421,10 +508,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
 
   const runtimeTarget = options.runtimeTarget || 'web-express';
 
-  const [hasFfmpeg, hasFfprobe] = await Promise.all([
-    checkBinary('ffmpeg', ['-version']),
-    checkBinary('ffprobe', ['-version']),
+  const [ffmpegInfo, ffprobeInfo] = await Promise.all([
+    resolveBinaryPath('FFMPEG_PATH', getBundledFfmpegPath, 'ffmpeg'),
+    resolveBinaryPath('FFPROBE_PATH', getBundledFfprobePath, 'ffprobe'),
   ]);
+  resolvedFfmpegBin = ffmpegInfo.bin;
+  resolvedFfprobeBin = ffprobeInfo.bin;
+  const hasFfmpeg = ffmpegInfo.available;
+  const hasFfprobe = ffprobeInfo.available;
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
@@ -444,7 +535,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       return;
     }
     try {
-      const {stdout} = await execFileAsync('ffprobe', [
+      const {stdout} = await execFileAsync(resolvedFfprobeBin, [
         '-v', 'quiet',
         '-print_format', 'json',
         '-show_format',
@@ -781,16 +872,20 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         (f: VideoFormat) => !f.isDrm && !f.isOtf && !f.isHLS,
       );
 
-      const audioCandidates = usable
-        .filter((f: VideoFormat) => !f.hasVideo && f.hasAudio)
-        .sort((a: VideoFormat, b: VideoFormat) => {
-          const aMp4 = a.container === 'mp4' ? 1 : 0;
-          const bMp4 = b.container === 'mp4' ? 1 : 0;
-          if (aMp4 !== bMp4 && Math.abs((b.audioBitrate || 0) - (a.audioBitrate || 0)) < 32) {
-            return bMp4 - aMp4;
-          }
-          return (b.audioBitrate || 0) - (a.audioBitrate || 0);
-        });
+      const rawAudioPool = usable.filter((f: VideoFormat) => !f.hasVideo && f.hasAudio);
+      const fallbackAudioPool =
+        rawAudioPool.length > 0
+          ? rawAudioPool
+          : info.formats.filter((f: VideoFormat) => !f.hasVideo && f.hasAudio && !f.isDrm && Boolean(f.url));
+
+      const audioCandidates = fallbackAudioPool.sort((a: VideoFormat, b: VideoFormat) => {
+        const aMp4 = a.container === 'mp4' ? 1 : 0;
+        const bMp4 = b.container === 'mp4' ? 1 : 0;
+        if (aMp4 !== bMp4 && Math.abs((b.audioBitrate || 0) - (a.audioBitrate || 0)) < 32) {
+          return bMp4 - aMp4;
+        }
+        return (b.audioBitrate || 0) - (a.audioBitrate || 0);
+      });
       const bestAudio = audioCandidates[0];
 
       type OutFmt = {
@@ -914,6 +1009,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         durationSeconds: Number(details.lengthSeconds || 0),
         thumbnailUrl: bestThumb,
         viewCount: String(details.viewCount || '0'),
+        ffmpegAvailable: hasFfmpeg,
         formats,
       });
     } catch (err) {
@@ -947,7 +1043,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         const tempOut = path.join(OUTPUT_DIR, `${crypto.randomUUID()}.mp3`);
 
         await new Promise<void>((resolve, reject) => {
-          const ff = spawn('ffmpeg', [
+          const ff = spawn(resolvedFfmpegBin, [
             '-y',
             '-i', 'pipe:0',
             '-vn',
@@ -1187,7 +1283,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         reject(new Error('Abgebrochen'));
         return;
       }
-      const ff = spawn('ffmpeg', ['-progress', 'pipe:1', '-nostats', ...args], {
+      const ff = spawn(resolvedFfmpegBin, ['-progress', 'pipe:1', '-nostats', ...args], {
         shell: false,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -1234,11 +1330,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     job: ServerYoutubeJob,
     stream: NodeJS.ReadableStream,
     destPath: string,
-    onChunk: (bytes: number) => void,
+    onTotalBytes: (totalBytes: number) => void,
   ): Promise<void> => {
-    const ws = fs.createWriteStream(destPath);
+    const ws = fs.createWriteStream(destPath, {highWaterMark: 1024 * 1024});
+    let total = 0;
     stream.on('data', (chunk: Buffer | string) => {
-      onChunk(typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length);
+      total += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
+      onTotalBytes(total);
     });
     const onAbort = () => {
       const destroyable = stream as unknown as {destroy?: (err?: Error) => void};
@@ -1251,6 +1349,218 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     } finally {
       job.abortController.signal.removeEventListener('abort', onAbort);
     }
+  };
+
+  // Multi-connection 1.5 MiB ranged downloader: rides YouTube's unthrottled initial burst
+  // and breaks out of per-connection ~30 KB/s CDN throttling automatically.
+  const downloadFormatFast = async (
+    job: ServerYoutubeJob,
+    info: Awaited<ReturnType<typeof ytdl.getInfo>>,
+    format: VideoFormat,
+    destPath: string,
+    onTotalBytes: (totalBytes: number) => void,
+  ): Promise<void> => {
+    const totalLength = Number(format.contentLength || 0);
+    if (!format.url || !Number.isFinite(totalLength) || totalLength <= 0) {
+      await downloadTrackedStream(
+        job,
+        ytdl.download(info, {
+          format,
+          signal: job.abortController.signal,
+          chunkSize: 1_572_864,
+          highWaterMark: 2 * 1024 * 1024,
+        }),
+        destPath,
+        onTotalBytes,
+      );
+      return;
+    }
+
+    const CHUNK_SIZE = 1_572_864; // 1.5 MiB per HTTP range request
+    const chunks: Array<{start: number; end: number}> = [];
+    for (let pos = 0; pos < totalLength; pos += CHUNK_SIZE) {
+      chunks.push({start: pos, end: Math.min(pos + CHUNK_SIZE - 1, totalLength - 1)});
+    }
+
+    const concurrency = Math.min(4, chunks.length);
+    let nextIdx = 0;
+    let totalWritten = 0;
+    let activeUrl = format.url;
+    let activeClient = format.client;
+    let refreshCount = 0;
+    let refreshLock: Promise<void> | null = null;
+    let fallbackNeeded = false;
+
+    const refreshSignedUrl = async () => {
+      if (refreshLock) {
+        await refreshLock;
+        return;
+      }
+      refreshLock = (async () => {
+        if (refreshCount >= 2) {
+          fallbackNeeded = true;
+          return;
+        }
+        refreshCount += 1;
+        const freshInfo = await ytdl.getInfo(info.videoDetails.url, {
+          signal: job.abortController.signal,
+        });
+        const match = freshInfo.formats.find(
+          (f: VideoFormat) => f.itag === format.itag && Boolean(f.url),
+        );
+        if (!match?.url) {
+          fallbackNeeded = true;
+          return;
+        }
+        activeUrl = match.url;
+        activeClient = match.client;
+      })();
+      try {
+        await refreshLock;
+      } finally {
+        refreshLock = null;
+      }
+    };
+
+    const fastAc = new AbortController();
+    const fh = await fsp.open(destPath, 'w');
+    let workers: Array<Promise<void>> = [];
+    try {
+      const downloadSingleRange = async (chunkStart: number, chunkEnd: number) => {
+        let curPos = chunkStart;
+        let attempts = 0;
+
+        while (curPos <= chunkEnd) {
+          if (job.abortController.signal.aborted) throw new Error('Abgebrochen');
+          if (fallbackNeeded || fastAc.signal.aborted) throw new Error('FALLBACK_STREAM');
+
+          const chunkAc = new AbortController();
+          const combinedSignal = AbortSignal.any([
+            job.abortController.signal,
+            fastAc.signal,
+            chunkAc.signal,
+          ]);
+          const rangeUrl = new URL(activeUrl);
+          rangeUrl.searchParams.set('range', `${curPos}-${chunkEnd}`);
+
+          let lastByteAt = Date.now();
+          let reqBytes = 0;
+          const reqStartedAt = Date.now();
+
+          // Abort stalled (>7s no data) or throttled (<60 KB/s after 3.5s) chunk connections so a fresh fast connection takes over
+          const watchdog = setInterval(() => {
+            const now = Date.now();
+            if (now - lastByteAt > 7000) {
+              chunkAc.abort(new Error('STALL_TIMEOUT'));
+              return;
+            }
+            const elapsedSec = (now - reqStartedAt) / 1000;
+            if (elapsedSec > 3.5 && reqBytes / elapsedSec < 60_000) {
+              chunkAc.abort(new Error('THROTTLE_DETECTED'));
+            }
+          }, 1000);
+
+          try {
+            const ua = CLIENT_USER_AGENTS[activeClient] || CLIENT_USER_AGENTS.web_creator;
+            const resp = await fetch(rangeUrl.href, {
+              headers: {'User-Agent': ua},
+              signal: combinedSignal,
+            });
+
+            if (resp.status === 403 || resp.status === 410) {
+              await resp.body?.cancel().catch(() => undefined);
+              await refreshSignedUrl();
+              if (fallbackNeeded) throw new Error('FALLBACK_STREAM');
+              attempts += 1;
+              if (attempts > 5) throw new Error(`HTTP ${resp.status} beim Stream-Abruf`);
+              continue;
+            }
+
+            if (!resp.ok || !resp.body) {
+              await resp.body?.cancel().catch(() => undefined);
+              throw new Error(`HTTP ${resp.status}`);
+            }
+
+            const reader = resp.body.getReader();
+            try {
+              while (curPos <= chunkEnd) {
+                const {done, value} = await reader.read();
+                if (done) break;
+                if (!value || value.length === 0) continue;
+
+                lastByteAt = Date.now();
+                const remaining = chunkEnd - curPos + 1;
+                const slice = value.length > remaining ? value.subarray(0, remaining) : value;
+                if (slice.length > 0) {
+                  await fh.write(
+                    Buffer.from(slice.buffer, slice.byteOffset, slice.byteLength),
+                    0,
+                    slice.length,
+                    curPos,
+                  );
+                  curPos += slice.length;
+                  reqBytes += slice.length;
+                  totalWritten += slice.length;
+                  onTotalBytes(totalWritten);
+                }
+              }
+            } finally {
+              await reader.cancel().catch(() => undefined);
+            }
+
+            if (reqBytes > 0) attempts = 0;
+          } catch (err) {
+            if (job.abortController.signal.aborted) throw err;
+            if (err instanceof Error && err.message === 'FALLBACK_STREAM') throw err;
+            if (reqBytes > 0) {
+              // Made forward progress before watchdog reconnected: retry immediately without burning error budget
+              attempts = 0;
+              continue;
+            }
+            attempts += 1;
+            if (attempts >= 5) {
+              fallbackNeeded = true;
+              throw new Error('FALLBACK_STREAM');
+            }
+            await new Promise((r) => setTimeout(r, 120));
+          } finally {
+            clearInterval(watchdog);
+          }
+        }
+      };
+
+      workers = Array.from({length: concurrency}, async () => {
+        while (!fallbackNeeded && !job.abortController.signal.aborted) {
+          const idx = nextIdx++;
+          if (idx >= chunks.length) break;
+          const c = chunks[idx];
+          await downloadSingleRange(c.start, c.end);
+        }
+      });
+      await Promise.all(workers);
+    } catch (err) {
+      fastAc.abort();
+      await Promise.allSettled(workers);
+      await fh.close().catch(() => undefined);
+      if (job.abortController.signal.aborted) throw err;
+      // Clean fallback to ytdl.download with 1.5 MiB chunks
+      await safeUnlink(destPath);
+      onTotalBytes(0);
+      await downloadTrackedStream(
+        job,
+        ytdl.download(info, {
+          format,
+          signal: job.abortController.signal,
+          chunkSize: 1_572_864,
+          highWaterMark: 2 * 1024 * 1024,
+        }),
+        destPath,
+        onTotalBytes,
+      );
+      return;
+    }
+
+    await fh.close();
   };
 
   async function executeYoutubeJob(
@@ -1283,10 +1593,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         job.totalBytes = totalA;
         job.phaseLabel = 'Lade Audio-Stream…';
 
-        let loadedA = 0;
-        const aStream = ytdl.download(info, {format: bestAudio, signal: job.abortController.signal});
-        await downloadTrackedStream(job, aStream, tempAudio, (n) => {
-          loadedA += n;
+        await downloadFormatFast(job, info, bestAudio, tempAudio, (loadedA) => {
           job.downloadedBytes = loadedA;
           if (totalA > 0) {
             job.progressPct = Math.min(65, Math.max(4, Math.round((loadedA / totalA) * 65)));
@@ -1343,8 +1650,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
             return (b.container === 'mp4' ? 1 : 0) - (a.container === 'mp4' ? 1 : 0);
           })[0];
 
-        // Prefer high-res adaptive (+ audio mux) whenever it beats native progressive (or when native <= 360p)
-        if (adaptiveMatch && (!nativeMatch || (adaptiveMatch.height || 0) > (nativeMatch.height || 0))) {
+        // Prefer high-res adaptive (+ audio mux) whenever FFmpeg is available and beats native progressive
+        if (hasFfmpeg && adaptiveMatch && (!nativeMatch || (adaptiveMatch.height || 0) > (nativeMatch.height || 0))) {
           chosenFormat = adaptiveMatch;
         } else {
           chosenFormat =
@@ -1359,17 +1666,24 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       const shouldMuxAudio =
         chosenFormat.hasVideo && !chosenFormat.hasAudio && (params.mux !== false || !params.itag);
 
+      if (shouldMuxAudio && !hasFfmpeg) {
+        throw new Error('FFmpeg wird benötigt, um Video und Audio beim Download zusammenzuführen.');
+      }
+
       if (shouldMuxAudio && hasFfmpeg) {
-        const audioCandidates = usable
-          .filter((f: VideoFormat) => !f.hasVideo && f.hasAudio)
-          .sort((a: VideoFormat, b: VideoFormat) => {
-            const aMp4 = a.container === 'mp4' ? 1 : 0;
-            const bMp4 = b.container === 'mp4' ? 1 : 0;
-            if (aMp4 !== bMp4 && Math.abs((b.audioBitrate || 0) - (a.audioBitrate || 0)) < 32) {
-              return bMp4 - aMp4;
-            }
-            return (b.audioBitrate || 0) - (a.audioBitrate || 0);
-          });
+        const rawAudioPool = usable.filter((f: VideoFormat) => !f.hasVideo && f.hasAudio);
+        const fallbackAudioPool =
+          rawAudioPool.length > 0
+            ? rawAudioPool
+            : info.formats.filter((f: VideoFormat) => !f.hasVideo && f.hasAudio && !f.isDrm && Boolean(f.url));
+        const audioCandidates = fallbackAudioPool.sort((a: VideoFormat, b: VideoFormat) => {
+          const aMp4 = a.container === 'mp4' ? 1 : 0;
+          const bMp4 = b.container === 'mp4' ? 1 : 0;
+          if (aMp4 !== bMp4 && Math.abs((b.audioBitrate || 0) - (a.audioBitrate || 0)) < 32) {
+            return bMp4 - aMp4;
+          }
+          return (b.audioBitrate || 0) - (a.audioBitrate || 0);
+        });
         const audioFormat = audioCandidates[0];
         if (!audioFormat) throw new Error('Kein passender Audio-Stream zum Muxen gefunden.');
 
@@ -1396,24 +1710,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         };
 
         await Promise.all([
-          downloadTrackedStream(
-            job,
-            ytdl.download(info, {format: chosenFormat, signal: job.abortController.signal}),
-            tempVideo,
-            (n) => {
-              vLoaded += n;
-              updateDlPct();
-            },
-          ),
-          downloadTrackedStream(
-            job,
-            ytdl.download(info, {format: audioFormat, signal: job.abortController.signal}),
-            tempAudio,
-            (n) => {
-              aLoaded += n;
-              updateDlPct();
-            },
-          ),
+          downloadFormatFast(job, info, chosenFormat, tempVideo, (totalV) => {
+            vLoaded = totalV;
+            updateDlPct();
+          }),
+          downloadFormatFast(job, info, audioFormat, tempAudio, (totalA) => {
+            aLoaded = totalA;
+            updateDlPct();
+          }),
         ]);
 
         if (job.abortController.signal.aborted) return;
@@ -1434,7 +1738,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         await runFfmpegWithProgress(
           job,
           ['-y', '-i', tempVideo, '-i', tempAudio, '-map', '0:v:0', '-map', '1:a:0', ...vArgs, ...aArgs, '-movflags', '+faststart', tempOut],
-          durationSec,
+          Math.max(1, durationSec),
           76,
           99,
         );
@@ -1460,21 +1764,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       job.totalBytes = total;
       job.phaseLabel = `Lade Stream (${chosenFormat.qualityLabel || ext.toUpperCase()})…`;
 
-      let loaded = 0;
-      await downloadTrackedStream(
-        job,
-        ytdl.download(info, {format: chosenFormat, signal: job.abortController.signal}),
-        tempOut,
-        (n) => {
-          loaded += n;
-          job.downloadedBytes = loaded;
-          if (total > 0) {
-            job.progressPct = Math.min(99, Math.max(4, Math.round((loaded / total) * 99)));
-          } else {
-            job.progressPct = Math.min(95, Math.round(4 + (loaded / (1024 * 1024)) * 3));
-          }
-        },
-      );
+      await downloadFormatFast(job, info, chosenFormat, tempOut, (loaded) => {
+        job.downloadedBytes = loaded;
+        if (total > 0) {
+          job.progressPct = Math.min(99, Math.max(4, Math.round((loaded / total) * 99)));
+        } else {
+          job.progressPct = Math.min(95, Math.round(4 + (loaded / (1024 * 1024)) * 3));
+        }
+      });
 
       if (job.abortController.signal.aborted) return;
       const stat = await fsp.stat(tempOut);
@@ -1765,7 +2062,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       const fileHasAudio = await Promise.all(
         uploadedFiles.map(async (f) => {
           try {
-            const {stdout} = await execFileAsync('ffprobe', [
+            const {stdout} = await execFileAsync(resolvedFfprobeBin, [
               '-v', 'quiet',
               '-select_streams', 'a',
               '-show_entries', 'stream=codec_type',
@@ -1820,7 +2117,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
 
         if (trackClips.length === 0) continue;
 
-        // Build individual scaled clip nodes first
+        // Build individual scaled/animated clip nodes first
         const prepared = trackClips.map((clip) => {
           const id = clipTagSeq++;
           const rawDur = Math.max(0.1, clip.trimEnd - clip.trimStart);
@@ -1830,25 +2127,90 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
           const vTrim = `[${inIdx}:v]trim=start=${clip.trimStart.toFixed(3)}:end=${clip.trimEnd.toFixed(3)},setpts=(PTS-STARTPTS)/${speed.toFixed(4)},fps=${project.fps},setsar=1`;
           const tag = `vc_${id}`;
 
-          if (clip.scalePct < 99) {
+          const isCenteredDefault =
+            Math.abs(clip.scalePct - 100) < 0.5 &&
+            Math.abs(clip.xPct - 50) < 0.5 &&
+            Math.abs(clip.yPct - 50) < 0.5 &&
+            Math.abs(clip.rotationDeg) < 0.5;
+          const hasAnim = clip.animIn !== 'none' || clip.animOut !== 'none';
+          const needsAlpha = clip.opacity < 0.99 || Math.abs(clip.rotationDeg) >= 0.5 || hasAnim;
+
+          const extraTail: string[] = [];
+          if (needsAlpha) {
+            extraTail.push('format=yuva420p');
+          }
+          if (clip.opacity < 0.99) {
+            extraTail.push(`colorchannelmixer=aa=${clip.opacity.toFixed(2)}`);
+          }
+
+          // Local-time animations (scale, rotate, alpha fade)
+          const inD = clip.animIn !== 'none' ? Math.max(0.1, Math.min(clip.animInDuration, dur * 0.48)) : 0;
+          const outD = clip.animOut !== 'none' ? Math.max(0.1, Math.min(clip.animOutDuration, dur * 0.48)) : 0;
+
+          const scaleInTerms: string[] = [];
+          if (clip.animIn === 'zoom-in' || clip.animIn === 'spin-in') {
+            scaleInTerms.push(`(0.25+0.75*(1-pow(1-min(1,t/${inD.toFixed(3)}),3)))`);
+          } else if (clip.animIn === 'zoom-out') {
+            scaleInTerms.push(`(1.55-0.55*(1-pow(1-min(1,t/${inD.toFixed(3)}),3)))`);
+          } else if (clip.animIn === 'pop-bounce') {
+            const p = `min(1,t/${inD.toFixed(3)})`;
+            scaleInTerms.push(`max(0.15,0.25+0.75*(1+2.70158*pow(${p}-1,3)+1.70158*pow(${p}-1,2)))`);
+          }
+          if (clip.animOut === 'zoom-in') {
+            scaleInTerms.push(`(1+0.55*pow(max(0,1-(${dur.toFixed(3)}-t)/${outD.toFixed(3)}),2))`);
+          } else if (clip.animOut === 'zoom-out' || clip.animOut === 'pop-bounce' || clip.animOut === 'spin-in') {
+            scaleInTerms.push(`max(0.1,1-0.8*pow(max(0,1-(${dur.toFixed(3)}-t)/${outD.toFixed(3)}),2))`);
+          }
+          if (scaleInTerms.length > 0) {
+            const sExpr = scaleInTerms.join('*');
+            extraTail.push(
+              `scale=w='max(4,trunc(iw*(${sExpr})/2)*2)':h='max(4,trunc(ih*(${sExpr})/2)*2)':eval=frame`,
+            );
+          }
+
+          const rotParts: string[] = [];
+          if (Math.abs(clip.rotationDeg) >= 0.5) {
+            rotParts.push(`${((clip.rotationDeg * Math.PI) / 180).toFixed(4)}`);
+          }
+          if (clip.animIn === 'spin-in') {
+            rotParts.push(`(-0.45*(1-min(1,t/${inD.toFixed(3)})))`);
+          }
+          if (clip.animOut === 'spin-in') {
+            rotParts.push(`(0.45*max(0,1-(${dur.toFixed(3)}-t)/${outD.toFixed(3)}))`);
+          }
+          if (rotParts.length > 0) {
+            const rExpr = rotParts.join('+');
+            extraTail.push(
+              `rotate=a='${rExpr}':ow='ceil(hypot(iw,ih)/2)*2':oh='ceil(hypot(iw,ih)/2)*2':fillcolor=none`,
+            );
+          }
+
+          const alphaFadeInTypes = new Set([
+            'fade', 'slide-fade-left', 'slide-fade-right', 'slide-fade-up', 'slide-fade-down',
+            'zoom-in', 'zoom-out', 'pop-bounce', 'drop-in', 'spin-in',
+          ]);
+          if (inD > 0 && alphaFadeInTypes.has(clip.animIn)) {
+            extraTail.push(`fade=t=in:st=0:d=${Math.min(inD, 0.35).toFixed(3)}:alpha=1`);
+          }
+          if (outD > 0 && alphaFadeInTypes.has(clip.animOut)) {
+            extraTail.push(`fade=t=out:st=${Math.max(0, dur - Math.min(outD, 0.35)).toFixed(3)}:d=${Math.min(outD, 0.35).toFixed(3)}:alpha=1`);
+          }
+
+          const tailStr = extraTail.length > 0 ? `,${extraTail.join(',')}` : '';
+
+          if (!isCenteredDefault || hasAnim) {
+            // Transformed or animated clip: scale proportionally inside target box
             const boxW = Math.max(16, Math.round((width * clip.scalePct) / 100 / 2) * 2);
             const boxH = Math.max(16, Math.round((height * clip.scalePct) / 100 / 2) * 2);
+            const fitDir = project.fitMode === 'cover' && clip.scalePct >= 99 ? 'increase' : 'decrease';
+            const cropTail = '';
             filterParts.push(
-              `${vTrim},scale=${boxW}:${boxH}:force_original_aspect_ratio=decrease${
-                clip.opacity < 0.99
-                  ? `,format=yuva420p,colorchannelmixer=aa=${clip.opacity.toFixed(2)}`
-                  : ''
-              }[${tag}]`,
+              `${vTrim},scale=${boxW}:${boxH}:force_original_aspect_ratio=${fitDir}${cropTail}${tailStr}[${tag}]`,
             );
           } else {
-            const alphaTail =
-              clip.opacity < 0.99
-                ? `,format=yuva420p,colorchannelmixer=aa=${clip.opacity.toFixed(2)}`
-                : '';
-
             if (project.fitMode === 'contain') {
               filterParts.push(
-                `${vTrim},scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:black${alphaTail}[${tag}]`,
+                `${vTrim},scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:black${tailStr}[${tag}]`,
               );
             } else if (project.fitMode === 'blur-bg') {
               filterParts.push(`${vTrim},split=2[vbg_${id}][vfg_${id}]`);
@@ -1858,31 +2220,30 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
               filterParts.push(
                 `[vfg_${id}]scale=${width}:${height}:force_original_aspect_ratio=decrease[vfgb_${id}]`,
               );
-              filterParts.push(`[vbgb_${id}][vfgb_${id}]overlay=(W-w)/2:(H-h)/2${alphaTail}[${tag}]`);
+              filterParts.push(`[vbgb_${id}][vfgb_${id}]overlay=(W-w)/2:(H-h)/2${tailStr}[${tag}]`);
             } else {
               filterParts.push(
-                `${vTrim},scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height}${alphaTail}[${tag}]`,
+                `${vTrim},scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height}${tailStr}[${tag}]`,
               );
             }
           }
 
-          return {clip, dur, tag, endSec: clip.startSec + dur};
+          return {clip, dur, tag, endSec: clip.startSec + dur, isStandardFullFrame: isCenteredDefault && !hasAnim};
         });
 
-        // Group full-frame contiguous/overlapping clips on the same track with xfade transitions
+        // Group standard full-frame contiguous/overlapping clips on the same track with xfade transitions
         let i = 0;
         while (i < prepared.length) {
           let chainTag = prepared[i].tag;
           const chainStart = prepared[i].clip.startSec;
           let chainDur = prepared[i].dur;
-          const isFullFrame = prepared[i].clip.scalePct >= 99;
-          const xPct = prepared[i].clip.xPct;
-          const yPct = prepared[i].clip.yPct;
+          const leadClip = prepared[i].clip;
+          const canXfadeChain = prepared[i].isStandardFullFrame;
 
           while (
-            isFullFrame &&
+            canXfadeChain &&
             i + 1 < prepared.length &&
-            prepared[i + 1].clip.scalePct >= 99 &&
+            prepared[i + 1].isStandardFullFrame &&
             prepared[i].clip.transitionOut !== 'none' &&
             prepared[i + 1].clip.startSec <= chainStart + chainDur + 0.08
           ) {
@@ -1915,12 +2276,64 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
             `[${chainTag}]setpts=PTS-STARTPTS+${chainStart.toFixed(3)}/TB[${shiftedTag}]`,
           );
 
-          const ox = isFullFrame ? '0' : `(${width}*${(xPct / 100).toFixed(3)}-w/2)`;
-          const oy = isFullFrame ? '0' : `(${height}*${(yPct / 100).toFixed(3)}-h/2)`;
+          if (canXfadeChain) {
+            // Pure full-frame centered clip/chain
+            filterParts.push(
+              `[${currentV}][${shiftedTag}]overlay=x=0:y=0:enable='between(t,${chainStart.toFixed(3)},${chainEnd.toFixed(3)})':eof_action=pass[${nextBase}]`,
+            );
+          } else {
+            const baseX = `${width}*${(leadClip.xPct / 100).toFixed(4)}-w/2`;
+            const baseY = `${height}*${(leadClip.yPct / 100).toFixed(4)}-h/2`;
+            const dxTerms: string[] = [];
+            const dyTerms: string[] = [];
 
-          filterParts.push(
-            `[${currentV}][${shiftedTag}]overlay=x=${ox}:y=${oy}:enable='between(t,${chainStart.toFixed(3)},${chainEnd.toFixed(3)})':eof_action=pass[${nextBase}]`,
-          );
+            if (leadClip.animIn !== 'none') {
+              const inD = Math.max(0.1, Math.min(leadClip.animInDuration, chainDur * 0.48));
+              const eIn = `(1-pow(1-min(1,max(0,(t-${chainStart.toFixed(3)})/${inD.toFixed(3)})),3))`;
+              if (leadClip.animIn === 'fly-left' || leadClip.animIn === 'slide-fade-left') {
+                const dist = leadClip.animIn === 'fly-left' ? width : Math.round(width * 0.25);
+                dxTerms.push(`-(1-${eIn})*${dist}`);
+              } else if (leadClip.animIn === 'fly-right' || leadClip.animIn === 'slide-fade-right') {
+                const dist = leadClip.animIn === 'fly-right' ? width : Math.round(width * 0.25);
+                dxTerms.push(`(1-${eIn})*${dist}`);
+              } else if (leadClip.animIn === 'fly-top' || leadClip.animIn === 'slide-fade-down') {
+                const dist = leadClip.animIn === 'fly-top' ? height : Math.round(height * 0.25);
+                dyTerms.push(`-(1-${eIn})*${dist}`);
+              } else if (leadClip.animIn === 'fly-bottom' || leadClip.animIn === 'slide-fade-up') {
+                const dist = leadClip.animIn === 'fly-bottom' ? height : Math.round(height * 0.25);
+                dyTerms.push(`(1-${eIn})*${dist}`);
+              } else if (leadClip.animIn === 'drop-in') {
+                dyTerms.push(`-(1-${eIn})*${Math.round(height * 0.38)}`);
+              }
+            }
+
+            if (leadClip.animOut !== 'none') {
+              const outD = Math.max(0.1, Math.min(leadClip.animOutDuration, chainDur * 0.48));
+              const eOut = `pow(max(0,1-(${chainEnd.toFixed(3)}-t)/${outD.toFixed(3)}),2)`;
+              if (leadClip.animOut === 'fly-left' || leadClip.animOut === 'slide-fade-left') {
+                const dist = leadClip.animOut === 'fly-left' ? width : Math.round(width * 0.25);
+                dxTerms.push(`-${eOut}*${dist}`);
+              } else if (leadClip.animOut === 'fly-right' || leadClip.animOut === 'slide-fade-right') {
+                const dist = leadClip.animOut === 'fly-right' ? width : Math.round(width * 0.25);
+                dxTerms.push(`${eOut}*${dist}`);
+              } else if (leadClip.animOut === 'fly-top' || leadClip.animOut === 'slide-fade-up') {
+                const dist = leadClip.animOut === 'fly-top' ? height : Math.round(height * 0.25);
+                dyTerms.push(`-${eOut}*${dist}`);
+              } else if (leadClip.animOut === 'fly-bottom' || leadClip.animOut === 'slide-fade-down') {
+                const dist = leadClip.animOut === 'fly-bottom' ? height : Math.round(height * 0.25);
+                dyTerms.push(`${eOut}*${dist}`);
+              } else if (leadClip.animOut === 'drop-in') {
+                dyTerms.push(`${eOut}*${Math.round(height * 0.38)}`);
+              }
+            }
+
+            const ox = dxTerms.length > 0 ? `'${baseX}${dxTerms.map((d) => (d.startsWith('-') ? d : `+${d}`)).join('')}'` : `(${baseX})`;
+            const oy = dyTerms.length > 0 ? `'${baseY}${dyTerms.map((d) => (d.startsWith('-') ? d : `+${d}`)).join('')}'` : `(${baseY})`;
+
+            filterParts.push(
+              `[${currentV}][${shiftedTag}]overlay=x=${ox}:y=${oy}:enable='between(t,${chainStart.toFixed(3)},${chainEnd.toFixed(3)})':eof_action=pass[${nextBase}]`,
+            );
+          }
           currentV = nextBase;
           i++;
         }

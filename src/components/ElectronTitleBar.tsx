@@ -117,11 +117,11 @@ export function ElectronTitleBar({
         <button
           type="button"
           onClick={onOpenElectronModal}
-          title="Electron Desktop Export & Plattform"
+          title="Module & Desktop-Einstellungen"
           className="mr-1 hidden h-6 items-center gap-1.5 rounded border border-zinc-200 px-2 font-mono text-[10px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-950 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-white sm:flex"
         >
           <Monitor className="h-3 w-3" />
-          <span>{isElectron ? 'Desktop' : 'Electron Export'}</span>
+          <span>{isElectron ? 'Desktop' : 'System'}</span>
         </button>
 
         <button
@@ -140,7 +140,7 @@ export function ElectronTitleBar({
           type="button"
           onClick={() => void handleMinimize()}
           aria-label="Fenster minimieren"
-          title={isElectron ? 'Minimieren' : 'Minimieren (Electron-Vorschau)'}
+          title={isElectron ? 'Minimieren' : 'Minimieren'}
           className="flex h-full w-11 items-center justify-center text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-950 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-white"
         >
           <Minus className="h-3.5 w-3.5" />
@@ -164,7 +164,7 @@ export function ElectronTitleBar({
           type="button"
           onClick={() => void handleClose()}
           aria-label="Fenster schließen"
-          title={isElectron ? 'Schließen' : 'Electron Export-Optionen'}
+          title={isElectron ? 'Schließen' : 'Einstellungen öffnen'}
           className="flex h-full w-11 items-center justify-center text-zinc-600 transition-colors hover:bg-red-600 hover:text-white dark:text-zinc-400 dark:hover:bg-red-600 dark:hover:text-white"
         >
           <X className="h-3.5 w-3.5" />

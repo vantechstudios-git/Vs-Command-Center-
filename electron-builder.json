@@ -18,7 +18,9 @@
   ],
   "asarUnpack": [
     "node_modules/sharp/**/*",
-    "node_modules/@img/**/*"
+    "node_modules/@img/**/*",
+    "node_modules/ffmpeg-static/**/*",
+    "node_modules/ffprobe-static/**/*"
   ],
   "win": {
     "icon": "build/icon.ico",
@@ -31,15 +33,21 @@
         "target": "portable",
         "arch": ["x64"]
       }
-    ],
-    "artifactName": "${productName}-${version}-${arch}-${os}.${ext}"
+    ]
   },
   "nsis": {
+    "artifactName": "${productName}-Setup-${version}-${arch}.${ext}",
     "oneClick": false,
-    "allowToChangeInstallationDirectory": true,
     "perMachine": false,
+    "allowToChangeInstallationDirectory": true,
+    "installerIcon": "build/icon.ico",
+    "uninstallerIcon": "build/icon.ico",
     "createDesktopShortcut": true,
-    "createStartMenuShortcut": true
+    "createStartMenuShortcut": true,
+    "runAfterFinish": true
+  },
+  "portable": {
+    "artifactName": "${productName}-Portable-${version}-${arch}.${ext}"
   },
   "mac": {
     "icon": "build/icon.png",
