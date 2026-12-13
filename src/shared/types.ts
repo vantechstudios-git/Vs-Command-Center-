@@ -16,6 +16,7 @@ export interface EngineCapabilities {
   ffprobe: boolean;
   sharp: boolean;
   youtube: boolean;
+  ytDlp?: boolean;
 }
 
 export interface MediaProbeInfo {
@@ -65,6 +66,10 @@ export interface AudioProcessOptions {
   cutMode: 'keep' | 'remove';
   gainDb: number;
   normalize: boolean;
+  preventClipping: boolean;
+  compressor: boolean;
+  mono: boolean;
+  playbackSpeed: number;
   highpassHz: number;
   lowpassHz: number;
   fadeInSec: number;
@@ -106,6 +111,7 @@ export interface YoutubeVideoInfo {
   thumbnailUrl: string;
   viewCount: string;
   ffmpegAvailable?: boolean;
+  ytDlpAvailable?: boolean;
   formats: YoutubeFormatOption[];
 }
 
@@ -147,6 +153,8 @@ export interface YoutubeJobProgress {
   progressPct: number;
   downloadedBytes: number;
   totalBytes: number;
+  speedBps?: number;
+  engine?: string;
   filename?: string;
   error?: string;
 }

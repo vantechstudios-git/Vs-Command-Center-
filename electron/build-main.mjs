@@ -1,11 +1,13 @@
 import * as esbuild from 'esbuild';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {ensureIcons} from './ensure-icons.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 
 export async function buildElectronMain() {
+  await ensureIcons();
   await Promise.all([
     esbuild.build({
       entryPoints: [path.join(rootDir, 'electron/main.ts')],

@@ -389,7 +389,7 @@ export function VideoEditorTab() {
       }
     | null
   >(null);
-  const mediaRefs = useRef<Record<number, HTMLVideoElement | HTMLAudioElement | null>>({});
+  const mediaRefs = useRef<Record<string, HTMLVideoElement | null>>({});
   const audioClipRefs = useRef<Record<string, HTMLAudioElement | null>>({});
   const laneRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const rulerRef = useRef<HTMLDivElement>(null);
@@ -809,21 +809,29 @@ export function VideoEditorTab() {
         alphaOverride?: number,
         clipRect?: () => void,
         extraFilter?: string,
+        localTimeOverride?: number,
+        volumeMult?: number,
       ) => {
-        const video = mediaRefs.current[clip.fileIndex];
+        const video = mediaRefs.current[clip.id];
         if (!(video instanceof HTMLVideoElement)) return;
 
-        const targetLocal = Math.max(
-          clip.trimStart,
-          Math.min(clip.trimEnd, clip.trimStart + Math.max(0, t - clip.startSec) * clip.speed),
-        );
+        const computedLocal =
+          localTimeOverride !== undefined
+            ? localTimeOverride
+            : clip.trimStart + Math.max(0, t - clip.startSec) * clip.speed;
+        const targetLocal = Math.max(clip.trimStart, Math.min(clip.trimEnd, computedLocal));
         if (syncMedia) {
           if (Math.abs(video.currentTime - targetLocal) > 0.14) {
-            video.currentTime = Math.min(video.duration || targetLocal, targetLocal);
+            try {
+              video.currentTime = Math.min(video.duration || targetLocal, targetLocal);
+            } catch {
+              // ignore seek before metadata
+            }
           }
           video.playbackRate = clip.speed;
           const audible = isTrackAudible(clip.trackId) && !clip.muted;
-          video.volume = audible ? Math.min(1, clip.volume) : 0;
+          const vScale = volumeMult !== undefined ? Math.max(0, Math.min(1, volumeMult)) : 1;
+          video.volume = audible ? Math.min(1, clip.volume * vScale) : 0;
         }
 
         if (video.readyState < 2 || !video.videoWidth) return;
@@ -951,19 +959,29 @@ export function VideoEditorTab() {
         ctx.restore();
       };
 
-      const renderTransitionPair = (outClip: EditorClipSpec, inClip: EditorClipSpec, progress: number) => {
+      const renderTransitionPair = (
+        outClip: EditorClipSpec,
+        inClip: EditorClipSpec,
+        progress: number,
+        inLocalTimeOverride?: number,
+      ) => {
         const tr = outClip.transitionOut;
         const p = Math.max(0, Math.min(1, progress));
         const ep = easeOutCubic(p);
 
+        const drawOut = (alpha?: number, clipRect?: () => void, extraFilter?: string) =>
+          drawClipOnCanvas(outClip, alpha, clipRect, extraFilter, undefined, 1 - p);
+        const drawIn = (alpha?: number, clipRect?: () => void, extraFilter?: string) =>
+          drawClipOnCanvas(inClip, alpha, clipRect, extraFilter, inLocalTimeOverride, p);
+
         if (tr === 'none') {
-          drawClipOnCanvas(inClip);
+          drawIn(1);
         } else if (tr === 'fadeblack') {
-          if (p < 0.5) drawClipOnCanvas(outClip, 1 - p * 2);
-          else drawClipOnCanvas(inClip, (p - 0.5) * 2);
+          if (p < 0.5) drawOut(1 - p * 2);
+          else drawIn((p - 0.5) * 2);
         } else if (tr === 'fadewhite') {
-          if (p < 0.5) drawClipOnCanvas(outClip, 1);
-          else drawClipOnCanvas(inClip, 1);
+          if (p < 0.5) drawOut(1);
+          else drawIn(1);
           const flashAlpha = 1 - Math.abs(p - 0.5) * 2;
           ctx.save();
           ctx.fillStyle = `rgba(255,255,255,${flashAlpha.toFixed(3)})`;
@@ -972,44 +990,44 @@ export function VideoEditorTab() {
         } else if (tr === 'hblur') {
           const blurPx = Math.round((1 - Math.abs(p - 0.5) * 2) * 14);
           const blurStr = blurPx > 0 ? `blur(${blurPx}px)` : undefined;
-          drawClipOnCanvas(outClip, 1 - p, undefined, blurStr);
-          drawClipOnCanvas(inClip, p, undefined, blurStr);
+          drawOut(1 - p, undefined, blurStr);
+          drawIn(p, undefined, blurStr);
         } else if (tr === 'fadegrays') {
           const grayPct = Math.round((1 - Math.abs(p - 0.5) * 2) * 100);
           const grayStr = grayPct > 0 ? `grayscale(${grayPct}%)` : undefined;
-          drawClipOnCanvas(outClip, 1 - p, undefined, grayStr);
-          drawClipOnCanvas(inClip, p, undefined, grayStr);
+          drawOut(1 - p, undefined, grayStr);
+          drawIn(p, undefined, grayStr);
         } else if (tr === 'wipeleft' || tr === 'hlwind') {
-          drawClipOnCanvas(outClip, 1);
-          drawClipOnCanvas(inClip, 1, () => {
+          drawOut(1);
+          drawIn(1, () => {
             ctx.beginPath();
             ctx.rect(w * (1 - p), 0, w * p, h);
             ctx.clip();
           });
         } else if (tr === 'wiperight' || tr === 'hrwind') {
-          drawClipOnCanvas(outClip, 1);
-          drawClipOnCanvas(inClip, 1, () => {
+          drawOut(1);
+          drawIn(1, () => {
             ctx.beginPath();
             ctx.rect(0, 0, w * p, h);
             ctx.clip();
           });
         } else if (tr === 'wipeup') {
-          drawClipOnCanvas(outClip, 1);
-          drawClipOnCanvas(inClip, 1, () => {
+          drawOut(1);
+          drawIn(1, () => {
             ctx.beginPath();
             ctx.rect(0, h * (1 - p), w, h * p);
             ctx.clip();
           });
         } else if (tr === 'wipedown') {
-          drawClipOnCanvas(outClip, 1);
-          drawClipOnCanvas(inClip, 1, () => {
+          drawOut(1);
+          drawIn(1, () => {
             ctx.beginPath();
             ctx.rect(0, 0, w, h * p);
             ctx.clip();
           });
         } else if (tr === 'diagtl') {
-          drawClipOnCanvas(outClip, 1);
-          drawClipOnCanvas(inClip, 1, () => {
+          drawOut(1);
+          drawIn(1, () => {
             const k = p * 2;
             ctx.beginPath();
             ctx.moveTo(0, 0);
@@ -1019,8 +1037,8 @@ export function VideoEditorTab() {
             ctx.clip();
           });
         } else if (tr === 'diagbr') {
-          drawClipOnCanvas(outClip, 1);
-          drawClipOnCanvas(inClip, 1, () => {
+          drawOut(1);
+          drawIn(1, () => {
             const k = p * 2;
             ctx.beginPath();
             ctx.moveTo(w, h);
@@ -1033,92 +1051,92 @@ export function VideoEditorTab() {
           const prog = tr === 'smoothleft' ? ep : p;
           ctx.save();
           ctx.translate(-w * prog, 0);
-          drawClipOnCanvas(outClip, 1);
+          drawOut(1);
           ctx.restore();
           ctx.save();
           ctx.translate(w * (1 - prog), 0);
-          drawClipOnCanvas(inClip, 1);
+          drawIn(1);
           ctx.restore();
         } else if (tr === 'slideright' || tr === 'smoothright') {
           const prog = tr === 'smoothright' ? ep : p;
           ctx.save();
           ctx.translate(w * prog, 0);
-          drawClipOnCanvas(outClip, 1);
+          drawOut(1);
           ctx.restore();
           ctx.save();
           ctx.translate(-w * (1 - prog), 0);
-          drawClipOnCanvas(inClip, 1);
+          drawIn(1);
           ctx.restore();
         } else if (tr === 'slideup') {
           ctx.save();
           ctx.translate(0, -h * p);
-          drawClipOnCanvas(outClip, 1);
+          drawOut(1);
           ctx.restore();
           ctx.save();
           ctx.translate(0, h * (1 - p));
-          drawClipOnCanvas(inClip, 1);
+          drawIn(1);
           ctx.restore();
         } else if (tr === 'slidedown') {
           ctx.save();
           ctx.translate(0, h * p);
-          drawClipOnCanvas(outClip, 1);
+          drawOut(1);
           ctx.restore();
           ctx.save();
           ctx.translate(0, -h * (1 - p));
-          drawClipOnCanvas(inClip, 1);
+          drawIn(1);
           ctx.restore();
         } else if (tr === 'coverleft') {
-          drawClipOnCanvas(outClip, 1);
+          drawOut(1);
           ctx.save();
           ctx.translate(w * (1 - ep), 0);
-          drawClipOnCanvas(inClip, 1);
+          drawIn(1);
           ctx.restore();
         } else if (tr === 'coverright') {
-          drawClipOnCanvas(outClip, 1);
+          drawOut(1);
           ctx.save();
           ctx.translate(-w * (1 - ep), 0);
-          drawClipOnCanvas(inClip, 1);
+          drawIn(1);
           ctx.restore();
         } else if (tr === 'revealleft') {
-          drawClipOnCanvas(inClip, 1);
+          drawIn(1);
           ctx.save();
           ctx.translate(-w * ep, 0);
-          drawClipOnCanvas(outClip, 1);
+          drawOut(1);
           ctx.restore();
         } else if (tr === 'circleopen') {
-          drawClipOnCanvas(outClip, 1);
+          drawOut(1);
           const maxR = Math.hypot(w / 2, h / 2);
-          drawClipOnCanvas(inClip, 1, () => {
+          drawIn(1, () => {
             ctx.beginPath();
             ctx.arc(w / 2, h / 2, maxR * p, 0, Math.PI * 2);
             ctx.clip();
           });
         } else if (tr === 'circleclose') {
-          drawClipOnCanvas(inClip, 1);
+          drawIn(1);
           const maxR = Math.hypot(w / 2, h / 2);
-          drawClipOnCanvas(outClip, 1, () => {
+          drawOut(1, () => {
             ctx.beginPath();
             ctx.arc(w / 2, h / 2, maxR * (1 - p), 0, Math.PI * 2);
             ctx.clip();
           });
         } else if (tr === 'horzopen') {
-          drawClipOnCanvas(outClip, 1);
-          drawClipOnCanvas(inClip, 1, () => {
+          drawOut(1);
+          drawIn(1, () => {
             ctx.beginPath();
             ctx.rect(w / 2 - (w * p) / 2, 0, w * p, h);
             ctx.clip();
           });
         } else if (tr === 'vertopen') {
-          drawClipOnCanvas(outClip, 1);
-          drawClipOnCanvas(inClip, 1, () => {
+          drawOut(1);
+          drawIn(1, () => {
             ctx.beginPath();
             ctx.rect(0, h / 2 - (h * p) / 2, w, h * p);
             ctx.clip();
           });
         } else if (tr === 'radial') {
-          drawClipOnCanvas(outClip, 1);
+          drawOut(1);
           const maxR = Math.hypot(w, h);
-          drawClipOnCanvas(inClip, 1, () => {
+          drawIn(1, () => {
             ctx.beginPath();
             ctx.moveTo(w / 2, h / 2);
             ctx.arc(w / 2, h / 2, maxR, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * p);
@@ -1130,39 +1148,39 @@ export function VideoEditorTab() {
           ctx.translate(w / 2, h / 2);
           ctx.scale(1 + p * 0.45, 1 + p * 0.45);
           ctx.translate(-w / 2, -h / 2);
-          drawClipOnCanvas(outClip, 1 - p);
+          drawOut(1 - p);
           ctx.restore();
-          drawClipOnCanvas(inClip, p);
+          drawIn(p);
         } else if (tr === 'squeezeh') {
           ctx.save();
           ctx.translate(w / 2, h / 2);
           ctx.scale(Math.max(0.02, 1 - p), 1);
           ctx.translate(-w / 2, -h / 2);
-          drawClipOnCanvas(outClip, 1);
+          drawOut(1);
           ctx.restore();
           ctx.save();
           ctx.translate(w / 2, h / 2);
           ctx.scale(Math.max(0.02, p), 1);
           ctx.translate(-w / 2, -h / 2);
-          drawClipOnCanvas(inClip, 1);
+          drawIn(1);
           ctx.restore();
         } else if (tr === 'squeezev') {
           ctx.save();
           ctx.translate(w / 2, h / 2);
           ctx.scale(1, Math.max(0.02, 1 - p));
           ctx.translate(-w / 2, -h / 2);
-          drawClipOnCanvas(outClip, 1);
+          drawOut(1);
           ctx.restore();
           ctx.save();
           ctx.translate(w / 2, h / 2);
           ctx.scale(1, Math.max(0.02, p));
           ctx.translate(-w / 2, -h / 2);
-          drawClipOnCanvas(inClip, 1);
+          drawIn(1);
           ctx.restore();
         } else {
           // fade, dissolve, pixelize fallback
-          drawClipOnCanvas(outClip, 1 - p);
-          drawClipOnCanvas(inClip, p);
+          drawOut(1 - p);
+          drawIn(p);
         }
       };
 
@@ -1197,13 +1215,16 @@ export function VideoEditorTab() {
           if (
             nxt &&
             cur.transitionOut !== 'none' &&
-            nxt.startSec <= curEnd + 0.08 &&
-            nxt.startSec >= curEnd - 0.01
+            nxt.startSec <= curEnd + 0.12 &&
+            nxt.startSec >= curEnd - 0.02
           ) {
-            const tDur = Math.max(0.1, Math.min(cur.transitionDuration, curDur - 0.05, nxtDur - 0.05));
+            const tDur = Math.max(0.1, Math.min(cur.transitionDuration, curDur - 0.06, nxtDur - 0.06));
             const trStart = curEnd - tDur;
             if (t >= trStart && t <= curEnd) {
-              renderTransitionPair(cur, nxt, (t - trStart) / tDur);
+              const progress = Math.max(0, Math.min(1, (t - trStart) / tDur));
+              // Advance incoming clip continuously during transition window to match FFmpeg xfade!
+              const inLocalT = nxt.trimStart + Math.max(0, t - trStart) * nxt.speed;
+              renderTransitionPair(cur, nxt, progress, inLocalT);
             } else {
               drawClipOnCanvas(cur);
             }
@@ -1386,17 +1407,35 @@ export function VideoEditorTab() {
         return;
       }
 
-      // Active video file indices
-      const activeVideoIndices = new Set<number>();
-      clips.forEach((c) => {
-        const end = c.startSec + (c.trimEnd - c.trimStart) / c.speed;
-        if (nextT >= c.startSec - 0.02 && nextT <= end + 0.02) activeVideoIndices.add(c.fileIndex);
-      });
+      // Active per-clip video elements (including incoming clips inside an adjacent transition window)
+      const activeVideoIds = new Set<string>();
+      for (const track of videoTracksRenderOrder) {
+        const tClips = clips
+          .filter((c) => c.trackId === track.id)
+          .slice()
+          .sort((a, b) => a.startSec - b.startSec);
+        for (let ci = 0; ci < tClips.length; ci++) {
+          const c = tClips[ci];
+          const dur = (c.trimEnd - c.trimStart) / c.speed;
+          const end = c.startSec + dur;
+          if (nextT >= c.startSec - 0.02 && nextT <= end + 0.02) {
+            activeVideoIds.add(c.id);
+          }
+          // Pre-roll incoming clip during outgoing transition so both streams play live
+          const nxt = ci + 1 < tClips.length ? tClips[ci + 1] : null;
+          if (nxt && c.transitionOut !== 'none' && nxt.startSec <= end + 0.12) {
+            const nxtDur = (nxt.trimEnd - nxt.trimStart) / nxt.speed;
+            const tDur = Math.max(0.1, Math.min(c.transitionDuration, dur - 0.06, nxtDur - 0.06));
+            if (nextT >= end - tDur - 0.15 && nextT <= end + 0.05) {
+              activeVideoIds.add(nxt.id);
+            }
+          }
+        }
+      }
 
-      Object.entries(mediaRefs.current).forEach(([idxStr, el]) => {
+      Object.entries(mediaRefs.current).forEach(([clipId, el]) => {
         if (!el) return;
-        const idx = Number(idxStr);
-        if (activeVideoIndices.has(idx)) {
+        if (activeVideoIds.has(clipId)) {
           if (el.paused) el.play().catch(() => undefined);
         } else if (!el.paused) {
           el.pause();
@@ -1428,7 +1467,7 @@ export function VideoEditorTab() {
     return () => {
       if (lastRafRef.current !== null) cancelAnimationFrame(lastRafRef.current);
     };
-  }, [playing, totalDuration, clips, audioClips, drawFrameAt]);
+  }, [playing, totalDuration, clips, audioClips, videoTracksRenderOrder, drawFrameAt]);
 
   const seekTo = useCallback(
     (t: number) => {
@@ -2582,7 +2621,7 @@ export function VideoEditorTab() {
       null;
 
     if (!targetClip) return null;
-    const video = mediaRefs.current[targetClip.fileIndex];
+    const video = mediaRefs.current[targetClip.id];
     const asset = assets[targetClip.fileIndex];
     const vw = (video instanceof HTMLVideoElement && video.videoWidth) || asset?.width || w;
     const vh = (video instanceof HTMLVideoElement && video.videoHeight) || asset?.height || h;
@@ -2721,7 +2760,7 @@ export function VideoEditorTab() {
         .sort((a, b) => b.startSec - a.startSec);
 
       for (const c of active) {
-        const video = mediaRefs.current[c.fileIndex];
+        const video = mediaRefs.current[c.id];
         const asset = assets[c.fileIndex];
         const vw = (video instanceof HTMLVideoElement && video.videoWidth) || asset?.width || w;
         const vh = (video instanceof HTMLVideoElement && video.videoHeight) || asset?.height || h;
@@ -2834,14 +2873,17 @@ export function VideoEditorTab() {
 
   return (
     <div className="space-y-4">
-      {/* Hidden media elements powering Canvas + independent per-clip Audio playback */}
+      {/* Hidden per-clip media elements powering Canvas transitions + independent Audio playback */}
       <div className="hidden">
-        {assets.map((asset, idx) =>
-          asset.kind === 'video' ? (
+        {clips.map((clip) => {
+          const asset = assets[clip.fileIndex];
+          if (!asset || asset.kind !== 'video') return null;
+          return (
             <video
-              key={asset.url}
+              key={`vc-${clip.id}`}
               ref={(el) => {
-                mediaRefs.current[idx] = el;
+                if (el) mediaRefs.current[clip.id] = el;
+                else delete mediaRefs.current[clip.id];
               }}
               src={asset.url}
               playsInline
@@ -2850,8 +2892,8 @@ export function VideoEditorTab() {
                 if (!playingRef.current) drawFrameAt(playheadRef.current, true);
               }}
             />
-          ) : null,
-        )}
+          );
+        })}
         {audioClips.map((ac) => {
           const asset = assets[ac.fileIndex];
           if (!asset) return null;
@@ -4948,6 +4990,61 @@ export function VideoEditorTab() {
                                 className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize bg-zinc-400/30 hover:bg-zinc-400/70"
                               />
                             </div>
+                          );
+                        })}
+
+                        {/* Clickable Transition Junction Handles between adjacent/overlapping clips */}
+                        {trackClips.map((clip, idx) => {
+                          const nxt = trackClips[idx + 1];
+                          if (!nxt) return null;
+                          const curDur = Math.max(0.2, (clip.trimEnd - clip.trimStart) / clip.speed);
+                          const curEnd = clip.startSec + curDur;
+                          if (nxt.startSec > curEnd + 0.12) return null;
+
+                          const isOverlap = nxt.startSec < curEnd - 0.02;
+                          const seamSec = isOverlap ? (nxt.startSec + curEnd) / 2 : curEnd;
+                          const hasTr = clip.transitionOut !== 'none';
+                          const trOpt = TRANSITION_OPTIONS.find((t) => t.id === clip.transitionOut);
+                          const previewSeekSec = isOverlap
+                            ? seamSec
+                            : Math.max(clip.startSec, curEnd - Math.min(clip.transitionDuration, curDur * 0.5) / 2);
+
+                          return (
+                            <button
+                              key={`tr-seam-${clip.id}`}
+                              type="button"
+                              title={
+                                hasTr
+                                  ? `Übergang: ${trOpt?.label || clip.transitionOut} (${clip.transitionDuration.toFixed(1)}s) · Klicken zum Bearbeiten`
+                                  : 'Übergang zwischen Clips hinzufügen'
+                              }
+                              style={{left: `${seamSec * pxPerSec}px`}}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedItems([{kind: 'video', id: clip.id}]);
+                                selectionAnchorRef.current = {kind: 'video', id: clip.id};
+                                if (!hasTr) {
+                                  pushUndo();
+                                  setClips((prev) =>
+                                    prev.map((c) =>
+                                      c.id === clip.id
+                                        ? {...c, transitionOut: 'fade', transitionDuration: 0.5}
+                                        : c,
+                                    ),
+                                  );
+                                }
+                                setInspectorTab('effects');
+                                seekTo(previewSeekSec);
+                              }}
+                              className={`absolute top-1/2 z-10 -translate-x-1/2 -translate-y-1/2 rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold shadow-sm transition-transform hover:scale-105 ${
+                                hasTr
+                                  ? 'border-zinc-950 bg-zinc-950 text-white dark:border-white dark:bg-white dark:text-zinc-950'
+                                  : 'border-zinc-400 bg-white/95 text-zinc-700 hover:border-zinc-900 dark:border-zinc-600 dark:bg-zinc-900/95 dark:text-zinc-300 dark:hover:border-white'
+                              }`}
+                            >
+                              {hasTr ? `${clip.transitionDuration.toFixed(1)}s` : '+'}
+                            </button>
                           );
                         })}
                       </div>

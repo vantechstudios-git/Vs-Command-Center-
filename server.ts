@@ -2,7 +2,7 @@ import express from 'express';
 import type {Request, Response, NextFunction} from 'express';
 import multer from 'multer';
 import sharp from 'sharp';
-import {Ytdl, chooseFormat, Quality, parsePlaylistId, parseVideoId} from '@distube/ytdl-core';
+import {Ytdl, Client, chooseFormat, Quality, parsePlaylistId, parseVideoId} from '@distube/ytdl-core';
 import type {VideoFormat} from '@distube/ytdl-core';
 import {z} from 'zod';
 import {spawn, execFile} from 'node:child_process';
@@ -19,7 +19,10 @@ import {generateProceduralTexture, processUploadedImageToTexture} from './server
 
 const execFileAsync = promisify(execFile);
 const nodeRequire = createRequire(import.meta.url);
-const ytdl = new Ytdl({timeoutMs: 12_000});
+const ytdl = new Ytdl({timeoutMs: 15_000});
+const ytdlVision = new Ytdl({clients: [Client.VisionOS], timeoutMs: 15_000});
+const ytdlTv = new Ytdl({clients: [Client.Tv], timeoutMs: 15_000});
+const ytdlEmbedded = new Ytdl({clients: [Client.WebEmbedded], timeoutMs: 15_000});
 
 const CLIENT_USER_AGENTS: Record<string, string> = {
   visionos:
@@ -36,6 +39,7 @@ const CLIENT_USER_AGENTS: Record<string, string> = {
 
 let resolvedFfmpegBin = 'ffmpeg';
 let resolvedFfprobeBin = 'ffprobe';
+let resolvedYtDlpBin: string | null = null;
 
 function normalizeAsarUnpacked(binPath: string): string {
   return binPath.replace(/app\.asar([\\/])/g, 'app.asar.unpacked$1');
@@ -202,6 +206,10 @@ const audioProcessSchema = z.object({
   cutMode: z.enum(['keep', 'remove']).default('keep'),
   gainDb: z.coerce.number().min(-24).max(24).default(0),
   normalize: z.boolean().default(false),
+  preventClipping: z.boolean().default(true),
+  compressor: z.boolean().default(false),
+  mono: z.boolean().default(false),
+  playbackSpeed: z.coerce.number().min(0.5).max(2.0).default(1),
   highpassHz: z.coerce.number().min(0).max(2000).default(0),
   lowpassHz: z.coerce.number().min(0).max(22000).default(0),
   fadeInSec: z.coerce.number().min(0).max(30).default(0),
@@ -508,14 +516,31 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
 
   const runtimeTarget = options.runtimeTarget || 'web-express';
 
-  const [ffmpegInfo, ffprobeInfo] = await Promise.all([
+  const ytDlpCandidates: string[] = [];
+  if (process.env.YT_DLP_PATH?.trim()) ytDlpCandidates.push(process.env.YT_DLP_PATH.trim());
+  const binExt = process.platform === 'win32' ? '.exe' : '';
+  const localBinYtDlp = path.resolve('bin', `yt-dlp${binExt}`);
+  if (fs.existsSync(localBinYtDlp)) ytDlpCandidates.push(localBinYtDlp);
+  ytDlpCandidates.push(process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp');
+
+  const resolveYtDlp = async (): Promise<string | null> => {
+    for (const candidate of ytDlpCandidates) {
+      if (await checkBinary(candidate, ['--version'])) return candidate;
+    }
+    return null;
+  };
+
+  const [ffmpegInfo, ffprobeInfo, ytDlpPath] = await Promise.all([
     resolveBinaryPath('FFMPEG_PATH', getBundledFfmpegPath, 'ffmpeg'),
     resolveBinaryPath('FFPROBE_PATH', getBundledFfprobePath, 'ffprobe'),
+    resolveYtDlp(),
   ]);
   resolvedFfmpegBin = ffmpegInfo.bin;
   resolvedFfprobeBin = ffprobeInfo.bin;
+  resolvedYtDlpBin = ytDlpPath;
   const hasFfmpeg = ffmpegInfo.available;
   const hasFfprobe = ffprobeInfo.available;
+  const hasYtDlp = Boolean(resolvedYtDlpBin);
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
@@ -524,6 +549,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       ffprobe: hasFfprobe,
       sharp: true,
       youtube: true,
+      ytDlp: hasYtDlp,
     });
   });
 
@@ -706,6 +732,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     const eqFreqs = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
     const filters: string[] = [];
 
+    if (Math.abs(opts.playbackSpeed - 1) > 0.01) {
+      filters.push(`atempo=${opts.playbackSpeed.toFixed(3)}`);
+    }
+
     if (opts.highpassHz > 10) {
       filters.push(`highpass=f=${opts.highpassHz}`);
     }
@@ -719,6 +749,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       }
     });
 
+    if (opts.compressor) {
+      filters.push('acompressor=threshold=-16dB:ratio=3.5:attack=12:release=140:makeup=2');
+    }
+
     if (Math.abs(opts.gainDb) > 0.05) {
       filters.push(`volume=${opts.gainDb.toFixed(2)}dB`);
     }
@@ -727,12 +761,27 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       filters.push('loudnorm=I=-14:TP=-1.0:LRA=11');
     }
 
+    const postLimitFilters: string[] = [];
+    if (opts.preventClipping) {
+      // Strict -0.5 dBTP brickwall lookahead limiter with auto-level disabled (never boosts quiet sections)
+      postLimitFilters.push('alimiter=level_in=1:level_out=1:limit=0.94:attack=3:release=50:level=disabled');
+    }
+
     const hasValidRange = opts.trimEnd > opts.trimStart && opts.trimEnd > 0;
     const args: string[] = ['-y', '-i', file.path];
 
     if (opts.cutMode === 'remove' && hasValidRange && opts.durationSec > opts.trimEnd) {
       // Remove middle section: concat [0..trimStart] and [trimEnd..end]
-      const chain = filters.length > 0 ? `,${filters.join(',')}` : '';
+      const tailFilters = [...filters];
+      const remainingDur = Math.max(0.1, (opts.durationSec - (opts.trimEnd - opts.trimStart)) / opts.playbackSpeed);
+      if (opts.fadeInSec > 0) {
+        tailFilters.push(`afade=t=in:st=0:d=${Math.min(opts.fadeInSec, remainingDur * 0.5).toFixed(2)}`);
+      }
+      if (opts.fadeOutSec > 0 && remainingDur > opts.fadeOutSec) {
+        tailFilters.push(`afade=t=out:st=${Math.max(0, remainingDur - opts.fadeOutSec).toFixed(2)}:d=${opts.fadeOutSec.toFixed(2)}`);
+      }
+      tailFilters.push(...postLimitFilters);
+      const chain = tailFilters.length > 0 ? `,${tailFilters.join(',')}` : '';
       const filterComplex = `[0:a]atrim=0:${opts.trimStart.toFixed(3)},asetpts=PTS-STARTPTS[a0];[0:a]atrim=${opts.trimEnd.toFixed(3)},asetpts=PTS-STARTPTS[a1];[a0][a1]concat=n=2:v=0:a=1${chain}[outa]`;
       args.push('-filter_complex', filterComplex, '-map', '[outa]');
     } else {
@@ -740,25 +789,30 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       if (hasValidRange) {
         trimFilters.push(`atrim=start=${opts.trimStart.toFixed(3)}:end=${opts.trimEnd.toFixed(3)}`, 'asetpts=PTS-STARTPTS');
       }
-      const segDuration = hasValidRange
+      const rawSegDuration = hasValidRange
         ? Math.max(0.1, opts.trimEnd - opts.trimStart)
         : opts.durationSec;
+      const segDuration = rawSegDuration / opts.playbackSpeed;
 
+      const fadeFilters: string[] = [];
       if (opts.fadeInSec > 0) {
-        trimFilters.push(`afade=t=in:st=0:d=${opts.fadeInSec.toFixed(2)}`);
+        fadeFilters.push(`afade=t=in:st=0:d=${Math.min(opts.fadeInSec, Math.max(0.05, segDuration * 0.5)).toFixed(2)}`);
       }
       if (opts.fadeOutSec > 0 && segDuration > opts.fadeOutSec) {
         const fadeStart = Math.max(0, segDuration - opts.fadeOutSec);
-        trimFilters.push(`afade=t=out:st=${fadeStart.toFixed(2)}:d=${opts.fadeOutSec.toFixed(2)}`);
+        fadeFilters.push(`afade=t=out:st=${fadeStart.toFixed(2)}:d=${opts.fadeOutSec.toFixed(2)}`);
       }
 
-      const allAudioFilters = [...trimFilters, ...filters];
+      const allAudioFilters = [...trimFilters, ...filters, ...fadeFilters, ...postLimitFilters];
       if (allAudioFilters.length > 0) {
         args.push('-af', allAudioFilters.join(','));
       }
     }
 
     args.push('-vn');
+    if (opts.mono) {
+      args.push('-ac', '1');
+    }
     if (opts.outputFormat === 'mp3') {
       args.push('-c:a', 'libmp3lame', '-b:a', opts.bitrate);
     } else if (opts.outputFormat === 'wav') {
@@ -1010,6 +1064,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         thumbnailUrl: bestThumb,
         viewCount: String(details.viewCount || '0'),
         ffmpegAvailable: hasFfmpeg,
+        ytDlpAvailable: hasYtDlp,
         formats,
       });
     } catch (err) {
@@ -1242,7 +1297,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     }
   });
 
-  // 5c. Tracked YouTube Download & Muxing Jobs (Live Progress Bars)
+  // 5c. Tracked YouTube Download & Muxing Jobs (Live Progress Bars + Speed + Anti-Throttle Engine)
   interface ServerYoutubeJob {
     jobId: string;
     status: 'queued' | 'downloading' | 'muxing' | 'transcoding' | 'ready' | 'done' | 'error' | 'cancelled';
@@ -1250,6 +1305,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     progressPct: number;
     downloadedBytes: number;
     totalBytes: number;
+    speedBps?: number;
+    engine?: string;
     filename?: string;
     filePath?: string;
     mimeType?: string;
@@ -1326,16 +1383,33 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       });
     });
 
+  const createSpeedTracker = (job: ServerYoutubeJob) => {
+    let lastAt = Date.now();
+    let lastBytes = 0;
+    return (currentBytes: number) => {
+      const now = Date.now();
+      const dt = (now - lastAt) / 1000;
+      if (dt >= 0.65) {
+        const delta = Math.max(0, currentBytes - lastBytes);
+        job.speedBps = Math.round(delta / dt);
+        lastAt = now;
+        lastBytes = currentBytes;
+      }
+    };
+  };
+
   const downloadTrackedStream = async (
     job: ServerYoutubeJob,
     stream: NodeJS.ReadableStream,
     destPath: string,
     onTotalBytes: (totalBytes: number) => void,
   ): Promise<void> => {
-    const ws = fs.createWriteStream(destPath, {highWaterMark: 1024 * 1024});
+    const ws = fs.createWriteStream(destPath, {highWaterMark: 2 * 1024 * 1024});
+    const trackSpeed = createSpeedTracker(job);
     let total = 0;
     stream.on('data', (chunk: Buffer | string) => {
       total += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
+      trackSpeed(total);
       onTotalBytes(total);
     });
     const onAbort = () => {
@@ -1351,8 +1425,186 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     }
   };
 
-  // Multi-connection 1.5 MiB ranged downloader: rides YouTube's unthrottled initial burst
-  // and breaks out of per-connection ~30 KB/s CDN throttling automatically.
+  // Native yt-dlp runner (used automatically whenever yt-dlp is available on desktop/server)
+  const parseSizeUnitToBytes = (valueStr: string, unitStr: string): number => {
+    const val = Number(valueStr);
+    if (!Number.isFinite(val) || val < 0) return 0;
+    const u = unitStr.toLowerCase();
+    if (u.startsWith('g')) return Math.round(val * 1024 * 1024 * 1024);
+    if (u.startsWith('m')) return Math.round(val * 1024 * 1024);
+    if (u.startsWith('k')) return Math.round(val * 1024);
+    return Math.round(val);
+  };
+
+  const runYtDlpDownload = async (
+    job: ServerYoutubeJob,
+    params: {url: string; mode: 'video' | 'mp3'; itag?: number; mux?: boolean; maxHeight?: number},
+  ): Promise<{filePath: string; filename: string; mimeType: string}> => {
+    if (!resolvedYtDlpBin) throw new Error('yt-dlp nicht verfügbar');
+    job.engine = 'yt-dlp';
+    job.phaseLabel = 'Starte yt-dlp High-Speed Engine…';
+
+    // Quick title fetch (strictly -- before URL, shell: false)
+    let rawTitle = 'youtube_video';
+    try {
+      const {stdout} = await execFileAsync(
+        resolvedYtDlpBin,
+        ['--no-playlist', '--print', 'title', '--', params.url],
+        {timeout: 12_000},
+      );
+      const firstLine = stdout.trim().split('\n')[0]?.trim();
+      if (firstLine) rawTitle = firstLine;
+    } catch {
+      // keep default title if fast title fetch times out
+    }
+
+    const outExt = params.mode === 'mp3' ? 'mp3' : 'mp4';
+    const baseOut = path.join(OUTPUT_DIR, `${job.jobId}_ytdlp`);
+    const targetPath = `${baseOut}.${outExt}`;
+    job.tempFiles.push(targetPath);
+
+    const args: string[] = [
+      '--newline',
+      '--progress',
+      '--no-playlist',
+      '--no-part',
+      '--force-overwrites',
+      '--concurrent-fragments',
+      '4',
+    ];
+    if (hasFfmpeg && resolvedFfmpegBin) {
+      args.push('--ffmpeg-location', resolvedFfmpegBin);
+    }
+
+    if (params.mode === 'mp3') {
+      args.push(
+        '-x',
+        '--audio-format',
+        'mp3',
+        '--audio-quality',
+        '320K',
+        '-o',
+        `${baseOut}.%(ext)s`,
+      );
+    } else {
+      const capH = params.maxHeight || 1080;
+      let fmtSelector = `bestvideo[height<=${capH}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=${capH}]+bestaudio/best[height<=${capH}]/best`;
+      if (params.itag && Number.isInteger(params.itag)) {
+        fmtSelector =
+          params.mux !== false
+            ? `${params.itag}+bestaudio[ext=m4a]/${params.itag}+bestaudio/${params.itag}/${fmtSelector}`
+            : `${params.itag}/${fmtSelector}`;
+      }
+      args.push('-f', fmtSelector, '--merge-output-format', 'mp4', '-o', `${baseOut}.%(ext)s`);
+    }
+
+    args.push('--', params.url);
+
+    await new Promise<void>((resolve, reject) => {
+      if (job.abortController.signal.aborted) {
+        reject(new Error('Abgebrochen'));
+        return;
+      }
+      const proc = spawn(resolvedYtDlpBin!, args, {shell: false, stdio: ['ignore', 'pipe', 'pipe']});
+      job.activeProc = proc;
+      let errTail = '';
+      let outBuf = '';
+
+      const onAbort = () => {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      };
+      job.abortController.signal.addEventListener('abort', onAbort, {once: true});
+
+      const parseLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        // Example: [download]  42.3% of ~  52.10MiB at    8.42MiB/s ETA 00:03
+        const dlMatch = trimmed.match(
+          /\[download\]\s+(\d+(?:\.\d+)?)%\s+of\s+~?\s*(\d+(?:\.\d+)?)([KMG]?i?B)(?:\s+at\s+(\d+(?:\.\d+)?)([KMG]?i?B)\/s)?/i,
+        );
+        if (dlMatch) {
+          const pct = Math.min(96, Math.max(2, Math.round(Number(dlMatch[1]) * 0.92)));
+          const totalB = parseSizeUnitToBytes(dlMatch[2], dlMatch[3]);
+          job.progressPct = Math.max(job.progressPct, pct);
+          if (totalB > 0) {
+            job.totalBytes = totalB;
+            job.downloadedBytes = Math.round((totalB * Number(dlMatch[1])) / 100);
+          }
+          if (dlMatch[4] && dlMatch[5]) {
+            job.speedBps = parseSizeUnitToBytes(dlMatch[4], dlMatch[5]);
+          }
+          job.status = 'downloading';
+          job.phaseLabel = 'Lade Stream via yt-dlp…';
+          return;
+        }
+        if (/\[Merger\]|\[ExtractAudio\]/i.test(trimmed)) {
+          job.status = params.mode === 'mp3' ? 'transcoding' : 'muxing';
+          job.phaseLabel = params.mode === 'mp3' ? 'Konvertiere zu MP3 (320 kbps)…' : 'FFmpeg Muxing (MP4)…';
+          job.progressPct = Math.max(job.progressPct, 94);
+        }
+      };
+
+      proc.stdout.on('data', (chunk: Buffer) => {
+        outBuf += chunk.toString();
+        const lines = outBuf.split(/\r?\n/);
+        outBuf = lines.pop() || '';
+        lines.forEach(parseLine);
+      });
+      proc.stderr.on('data', (chunk: Buffer) => {
+        const text = chunk.toString();
+        errTail = (errTail + text).slice(-2000);
+        text.split(/\r?\n/).forEach(parseLine);
+      });
+      proc.on('error', reject);
+      proc.on('close', (code) => {
+        job.activeProc = undefined;
+        job.abortController.signal.removeEventListener('abort', onAbort);
+        if (job.abortController.signal.aborted) {
+          reject(new Error('Download abgebrochen.'));
+          return;
+        }
+        if (code === 0) resolve();
+        else reject(new Error(errTail.trim() || `yt-dlp beendet mit Code ${code}`));
+      });
+    });
+
+    // Locate output file (yt-dlp may write .mp4/.webm/.mkv/.mp3 depending on container)
+    let resolvedFile = targetPath;
+    if (!fs.existsSync(resolvedFile)) {
+      const files = await fsp.readdir(OUTPUT_DIR);
+      const found = files.find((f) => f.startsWith(`${job.jobId}_ytdlp.`));
+      if (found) {
+        resolvedFile = path.join(OUTPUT_DIR, found);
+        job.tempFiles.push(resolvedFile);
+      }
+    }
+    if (!fs.existsSync(resolvedFile)) {
+      throw new Error('yt-dlp hat keine Ausgabedatei erzeugt.');
+    }
+
+    const actualExt = path.extname(resolvedFile).replace('.', '') || outExt;
+    return {
+      filePath: resolvedFile,
+      filename: sanitizeDownloadFilename(rawTitle, actualExt),
+      mimeType: actualExt === 'mp3' ? 'audio/mpeg' : actualExt === 'webm' ? 'video/webm' : 'video/mp4',
+    };
+  };
+
+  // Append YouTube range query directly without re-encoding signed URL query parameters!
+  const appendYoutubeRangeParam = (rawUrl: string, start: number, end: number): string => {
+    const sep = rawUrl.includes('?') ? '&' : '?';
+    return `${rawUrl}${sep}range=${start}-${end}`;
+  };
+
+  // Anti-throttle multi-client ranged downloader:
+  // - Never mangles signed URLs via URL.searchParams.set()
+  // - Uses 3 concurrent 4 MiB chunks (avoids triggering 8-16 connection IP rate limits)
+  // - Rotates InnerTube clients (VisionOS / TV / WebEmbedded) when throttling is detected
+  // - Never loops infinitely: falls back cleanly to ytdl.download (10 MiB native ranged/SABR) and finishes
   const downloadFormatFast = async (
     job: ServerYoutubeJob,
     info: Awaited<ReturnType<typeof ytdl.getInfo>>,
@@ -1361,14 +1613,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     onTotalBytes: (totalBytes: number) => void,
   ): Promise<void> => {
     const totalLength = Number(format.contentLength || 0);
+    job.engine = format.url ? `Stream (${format.client || 'auto'})` : 'SABR (native)';
+
+    // SABR or unknown content length: delegate directly to ytdl-core's native 10 MiB ranged/SABR reader
     if (!format.url || !Number.isFinite(totalLength) || totalLength <= 0) {
       await downloadTrackedStream(
         job,
         ytdl.download(info, {
           format,
           signal: job.abortController.signal,
-          chunkSize: 1_572_864,
-          highWaterMark: 2 * 1024 * 1024,
+          chunkSize: 10 * 1024 * 1024,
+          highWaterMark: 4 * 1024 * 1024,
         }),
         destPath,
         onTotalBytes,
@@ -1376,47 +1631,61 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       return;
     }
 
-    const CHUNK_SIZE = 1_572_864; // 1.5 MiB per HTTP range request
+    // Small files (< 6 MiB, e.g. audio tracks) download fastest in 1-2 clean 4 MiB ranges
+    const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB ranges stay well inside YouTube's unthrottled burst window
     const chunks: Array<{start: number; end: number}> = [];
     for (let pos = 0; pos < totalLength; pos += CHUNK_SIZE) {
       chunks.push({start: pos, end: Math.min(pos + CHUNK_SIZE - 1, totalLength - 1)});
     }
 
-    const concurrency = Math.min(4, chunks.length);
+    const concurrency = Math.min(3, chunks.length);
     let nextIdx = 0;
     let totalWritten = 0;
     let activeUrl = format.url;
     let activeClient = format.client;
-    let refreshCount = 0;
-    let refreshLock: Promise<void> | null = null;
+    let activeInfo = info;
+    let activeFormat = format;
+    let clientRotationIdx = 0;
+    let throttleStrikes = 0;
+    let refreshLock: Promise<boolean> | null = null;
     let fallbackNeeded = false;
 
-    const refreshSignedUrl = async () => {
-      if (refreshLock) {
-        await refreshLock;
-        return;
-      }
+    const trackSpeed = createSpeedTracker(job);
+    const alternateClients: Array<{label: string; instance: Ytdl}> = [
+      {label: 'visionos', instance: ytdlVision},
+      {label: 'tv', instance: ytdlTv},
+      {label: 'web_embedded', instance: ytdlEmbedded},
+    ].filter((c) => c.label !== activeClient);
+
+    const rotateClientUrl = async (): Promise<boolean> => {
+      if (refreshLock) return refreshLock;
       refreshLock = (async () => {
-        if (refreshCount >= 2) {
-          fallbackNeeded = true;
-          return;
+        while (clientRotationIdx < alternateClients.length) {
+          const candidate = alternateClients[clientRotationIdx++];
+          try {
+            job.phaseLabel = `Wechsle Stream-Client (${candidate.label})…`;
+            const freshInfo = await candidate.instance.getInfo(info.videoDetails.url, {
+              signal: job.abortController.signal,
+            });
+            const match = freshInfo.formats.find(
+              (f: VideoFormat) => f.itag === format.itag && Boolean(f.url),
+            );
+            if (match?.url) {
+              activeInfo = freshInfo;
+              activeFormat = match;
+              activeUrl = match.url;
+              activeClient = match.client;
+              job.engine = `Stream (${activeClient || candidate.label})`;
+              return true;
+            }
+          } catch {
+            // try next client
+          }
         }
-        refreshCount += 1;
-        const freshInfo = await ytdl.getInfo(info.videoDetails.url, {
-          signal: job.abortController.signal,
-        });
-        const match = freshInfo.formats.find(
-          (f: VideoFormat) => f.itag === format.itag && Boolean(f.url),
-        );
-        if (!match?.url) {
-          fallbackNeeded = true;
-          return;
-        }
-        activeUrl = match.url;
-        activeClient = match.client;
+        return false;
       })();
       try {
-        await refreshLock;
+        return await refreshLock;
       } finally {
         refreshLock = null;
       }
@@ -1429,6 +1698,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       const downloadSingleRange = async (chunkStart: number, chunkEnd: number) => {
         let curPos = chunkStart;
         let attempts = 0;
+        let chunkThrottleResets = 0;
 
         while (curPos <= chunkEnd) {
           if (job.abortController.signal.aborted) throw new Error('Abgebrochen');
@@ -1440,39 +1710,48 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
             fastAc.signal,
             chunkAc.signal,
           ]);
-          const rangeUrl = new URL(activeUrl);
-          rangeUrl.searchParams.set('range', `${curPos}-${chunkEnd}`);
 
+          const rangedUrl = appendYoutubeRangeParam(activeUrl, curPos, chunkEnd);
           let lastByteAt = Date.now();
           let reqBytes = 0;
           const reqStartedAt = Date.now();
+          let abortedReason = '';
 
-          // Abort stalled (>7s no data) or throttled (<60 KB/s after 3.5s) chunk connections so a fresh fast connection takes over
+          // Watchdog: detect hard stall (>10s zero bytes) or severe CDN throttle (<100 KB/s after 5s),
+          // but ONLY abort for throttle up to 2 times per chunk so downloads NEVER loop infinitely!
           const watchdog = setInterval(() => {
             const now = Date.now();
-            if (now - lastByteAt > 7000) {
+            if (now - lastByteAt > 10_000) {
+              abortedReason = 'STALL_TIMEOUT';
               chunkAc.abort(new Error('STALL_TIMEOUT'));
               return;
             }
             const elapsedSec = (now - reqStartedAt) / 1000;
-            if (elapsedSec > 3.5 && reqBytes / elapsedSec < 60_000) {
+            if (chunkThrottleResets < 2 && elapsedSec > 5.0 && reqBytes / elapsedSec < 100_000) {
+              abortedReason = 'THROTTLE_DETECTED';
               chunkAc.abort(new Error('THROTTLE_DETECTED'));
             }
           }, 1000);
 
           try {
-            const ua = CLIENT_USER_AGENTS[activeClient] || CLIENT_USER_AGENTS.web_creator;
-            const resp = await fetch(rangeUrl.href, {
-              headers: {'User-Agent': ua},
+            const ua = CLIENT_USER_AGENTS[activeClient] || CLIENT_USER_AGENTS.visionos;
+            const resp = await fetch(rangedUrl, {
+              headers: {
+                'User-Agent': ua,
+                Accept: '*/*',
+              },
               signal: combinedSignal,
             });
 
-            if (resp.status === 403 || resp.status === 410) {
+            if (resp.status === 403 || resp.status === 410 || resp.status === 429) {
               await resp.body?.cancel().catch(() => undefined);
-              await refreshSignedUrl();
-              if (fallbackNeeded) throw new Error('FALLBACK_STREAM');
+              const rotated = await rotateClientUrl();
               attempts += 1;
-              if (attempts > 5) throw new Error(`HTTP ${resp.status} beim Stream-Abruf`);
+              if (!rotated && attempts >= 3) {
+                fallbackNeeded = true;
+                throw new Error('FALLBACK_STREAM');
+              }
+              await new Promise((r) => setTimeout(r, 350 * attempts));
               continue;
             }
 
@@ -1501,6 +1780,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
                   curPos += slice.length;
                   reqBytes += slice.length;
                   totalWritten += slice.length;
+                  trackSpeed(totalWritten);
                   onTotalBytes(totalWritten);
                 }
               }
@@ -1512,17 +1792,23 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
           } catch (err) {
             if (job.abortController.signal.aborted) throw err;
             if (err instanceof Error && err.message === 'FALLBACK_STREAM') throw err;
-            if (reqBytes > 0) {
-              // Made forward progress before watchdog reconnected: retry immediately without burning error budget
-              attempts = 0;
+
+            if (abortedReason === 'THROTTLE_DETECTED') {
+              chunkThrottleResets += 1;
+              throttleStrikes += 1;
+              if (throttleStrikes === 1 || throttleStrikes === 3) {
+                await rotateClientUrl();
+              }
+              // After switching clients, continue seamlessly from curPos without resetting budget endlessly
               continue;
             }
+
             attempts += 1;
-            if (attempts >= 5) {
+            if (attempts >= 4) {
               fallbackNeeded = true;
               throw new Error('FALLBACK_STREAM');
             }
-            await new Promise((r) => setTimeout(r, 120));
+            await new Promise((r) => setTimeout(r, 250 * attempts));
           } finally {
             clearInterval(watchdog);
           }
@@ -1543,16 +1829,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       await Promise.allSettled(workers);
       await fh.close().catch(() => undefined);
       if (job.abortController.signal.aborted) throw err;
-      // Clean fallback to ytdl.download with 1.5 MiB chunks
+      // Clean fallback to ytdl.download with 10 MiB native ranged/SABR stream
+      job.engine = 'Fallback (10 MiB)';
       await safeUnlink(destPath);
       onTotalBytes(0);
       await downloadTrackedStream(
         job,
-        ytdl.download(info, {
-          format,
+        ytdl.download(activeInfo, {
+          format: activeFormat,
           signal: job.abortController.signal,
-          chunkSize: 1_572_864,
-          highWaterMark: 2 * 1024 * 1024,
+          chunkSize: 10 * 1024 * 1024,
+          highWaterMark: 4 * 1024 * 1024,
         }),
         destPath,
         onTotalBytes,
@@ -1569,8 +1856,33 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
   ) {
     try {
       job.status = 'downloading';
-      job.phaseLabel = 'Lese Video-Metadaten…';
       job.progressPct = 2;
+
+      // Priority 1: Use yt-dlp automatically if installed on host/desktop (bypasses CDN throttling reliably)
+      if (resolvedYtDlpBin) {
+        try {
+          const res = await runYtDlpDownload(job, params);
+          if (job.abortController.signal.aborted) return;
+          const stat = await fsp.stat(res.filePath);
+          job.filename = res.filename;
+          job.filePath = res.filePath;
+          job.mimeType = res.mimeType;
+          job.totalBytes = stat.size;
+          job.downloadedBytes = stat.size;
+          job.progressPct = 100;
+          job.speedBps = undefined;
+          job.phaseLabel = 'Bereit zum Speichern';
+          job.status = 'ready';
+          return;
+        } catch (ytDlpErr) {
+          if (job.abortController.signal.aborted) return;
+          console.warn('[youtube] yt-dlp failed, falling back to built-in engine:', ytDlpErr);
+          job.phaseLabel = 'Wechsle auf integrierte Engine…';
+          job.progressPct = 3;
+        }
+      }
+
+      job.phaseLabel = 'Lese Video-Metadaten…';
 
       const info = await ytdl.getInfo(params.url, {signal: job.abortController.signal});
       if (job.abortController.signal.aborted) return;
@@ -1604,6 +1916,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
 
         if (job.abortController.signal.aborted) return;
         job.status = 'transcoding';
+        job.speedBps = undefined;
         job.phaseLabel = 'Konvertiere zu MP3 (320 kbps)…';
         job.progressPct = 66;
 
@@ -1650,7 +1963,6 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
             return (b.container === 'mp4' ? 1 : 0) - (a.container === 'mp4' ? 1 : 0);
           })[0];
 
-        // Prefer high-res adaptive (+ audio mux) whenever FFmpeg is available and beats native progressive
         if (hasFfmpeg && adaptiveMatch && (!nativeMatch || (adaptiveMatch.height || 0) > (nativeMatch.height || 0))) {
           chosenFormat = adaptiveMatch;
         } else {
@@ -1695,7 +2007,6 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         const vTotal = Number(chosenFormat.contentLength || 0);
         const aTotal = Number(audioFormat.contentLength || 0);
         job.totalBytes = vTotal > 0 ? vTotal + aTotal : 0;
-        job.phaseLabel = `Lade ${chosenFormat.qualityLabel || `${chosenFormat.height || ''}p`} Video + Audio…`;
 
         let vLoaded = 0;
         let aLoaded = 0;
@@ -1709,20 +2020,25 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
           }
         };
 
-        await Promise.all([
-          downloadFormatFast(job, info, chosenFormat, tempVideo, (totalV) => {
-            vLoaded = totalV;
-            updateDlPct();
-          }),
-          downloadFormatFast(job, info, audioFormat, tempAudio, (totalA) => {
-            aLoaded = totalA;
-            updateDlPct();
-          }),
-        ]);
+        // Sequential Audio then Video prevents doubling concurrent CDN connections per IP
+        job.phaseLabel = 'Lade Audio-Spur…';
+        await downloadFormatFast(job, info, audioFormat, tempAudio, (totalA) => {
+          aLoaded = totalA;
+          updateDlPct();
+        });
+
+        if (job.abortController.signal.aborted) return;
+
+        job.phaseLabel = `Lade ${chosenFormat.qualityLabel || `${chosenFormat.height || ''}p`} Video…`;
+        await downloadFormatFast(job, info, chosenFormat, tempVideo, (totalV) => {
+          vLoaded = totalV;
+          updateDlPct();
+        });
 
         if (job.abortController.signal.aborted) return;
 
         job.status = 'muxing';
+        job.speedBps = undefined;
         job.phaseLabel = 'FFmpeg Audio-Muxing (MP4)…';
         job.progressPct = 76;
 
@@ -1781,6 +2097,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       job.totalBytes = stat.size;
       job.downloadedBytes = stat.size;
       job.progressPct = 100;
+      job.speedBps = undefined;
       job.phaseLabel = 'Bereit zum Speichern';
       job.status = 'ready';
     } catch (err) {
@@ -1842,6 +2159,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       progressPct: job.progressPct,
       downloadedBytes: job.downloadedBytes,
       totalBytes: job.totalBytes,
+      speedBps: job.speedBps,
+      engine: job.engine,
     });
   });
 
@@ -1858,6 +2177,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       progressPct: job.progressPct,
       downloadedBytes: job.downloadedBytes,
       totalBytes: job.totalBytes,
+      speedBps: job.speedBps,
+      engine: job.engine,
       filename: job.filename,
       error: job.error,
     });
@@ -2089,8 +2410,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         return true;
       };
 
-      // Compute total timeline duration
+      // Compute initial timeline duration (will be refined to exact post-xfade duration)
       let totalDuration = 0.5;
+      let effectiveDuration = 0.5;
       project.clips.forEach((c) => {
         const dur = Math.max(0.1, (c.trimEnd - c.trimStart) / Math.max(0.5, c.speed));
         totalDuration = Math.max(totalDuration, c.startSec + dur);
@@ -2098,9 +2420,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       project.audioClips.forEach((c) => {
         const dur = Math.max(0.1, (c.trimEnd - c.trimStart) / Math.max(0.5, c.speed));
         totalDuration = Math.max(totalDuration, c.startSec + dur);
+        effectiveDuration = Math.max(effectiveDuration, c.startSec + dur);
       });
 
-      // Base black video canvas for full timeline
+      // Base black video canvas for full timeline (duration updated after xfade chains)
+      const vBaseFilterIdx = filterParts.length;
       filterParts.push(`color=c=black:s=${width}x${height}:r=${project.fps}:d=${totalDuration.toFixed(3)}[vbase0]`);
       let currentV = 'vbase0';
       let vStageIdx = 0;
@@ -2109,6 +2433,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       const videoTracks = project.tracks.filter((t) => t.kind === 'video' && t.visible);
       let clipTagSeq = 0;
 
+      // Track adjusted audio start times & crossfade ramps for clips chained via xfade
+      const clipAudioSync = new Map<string, {startSec: number; fadeInSec: number; fadeOutSec: number}>();
+
       for (const track of videoTracks) {
         const trackClips = project.clips
           .filter((c) => c.trackId === track.id)
@@ -2116,6 +2443,19 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
           .sort((a, b) => a.startSec - b.startSec);
 
         if (trackClips.length === 0) continue;
+
+        // Determine which clips participate in a transition with a neighbor on this track
+        const clipParticipatesInXfade = new Set<string>();
+        for (let idx = 0; idx < trackClips.length - 1; idx++) {
+          const curC = trackClips[idx];
+          const nxtC = trackClips[idx + 1];
+          const curDur = Math.max(0.1, (curC.trimEnd - curC.trimStart) / Math.min(2, Math.max(0.5, curC.speed)));
+          const curEnd = curC.startSec + curDur;
+          if (curC.transitionOut !== 'none' && nxtC.startSec <= curEnd + 0.12) {
+            clipParticipatesInXfade.add(curC.id);
+            clipParticipatesInXfade.add(nxtC.id);
+          }
+        }
 
         // Build individual scaled/animated clip nodes first
         const prepared = trackClips.map((clip) => {
@@ -2133,6 +2473,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
             Math.abs(clip.yPct - 50) < 0.5 &&
             Math.abs(clip.rotationDeg) < 0.5;
           const hasAnim = clip.animIn !== 'none' || clip.animOut !== 'none';
+          const inXfade = clipParticipatesInXfade.has(clip.id);
           const needsAlpha = clip.opacity < 0.99 || Math.abs(clip.rotationDeg) >= 0.5 || hasAnim;
 
           const extraTail: string[] = [];
@@ -2203,14 +2544,37 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
             const boxW = Math.max(16, Math.round((width * clip.scalePct) / 100 / 2) * 2);
             const boxH = Math.max(16, Math.round((height * clip.scalePct) / 100 / 2) * 2);
             const fitDir = project.fitMode === 'cover' && clip.scalePct >= 99 ? 'increase' : 'decrease';
-            const cropTail = '';
-            filterParts.push(
-              `${vTrim},scale=${boxW}:${boxH}:force_original_aspect_ratio=${fitDir}${cropTail}${tailStr}[${tag}]`,
-            );
+            if (inXfade && !hasAnim) {
+              // Composite onto uniform full-frame canvas so xfade works seamlessly even for scaled/repositioned clips!
+              const rawTag = `vc_raw_${id}`;
+              const bgTag = `vc_bg_${id}`;
+              const px = `${width}*${(clip.xPct / 100).toFixed(4)}-w/2`;
+              const py = `${height}*${(clip.yPct / 100).toFixed(4)}-h/2`;
+              filterParts.push(
+                `${vTrim},scale=${boxW}:${boxH}:force_original_aspect_ratio=${fitDir}${tailStr}[${rawTag}]`,
+              );
+              filterParts.push(
+                `color=c=black:s=${width}x${height}:r=${project.fps}:d=${dur.toFixed(3)}[${bgTag}]`,
+              );
+              filterParts.push(
+                `[${bgTag}][${rawTag}]overlay=x=(${px}):y=(${py}):shortest=1,format=yuv420p,fps=${project.fps},setsar=1,settb=1/1000[${tag}]`,
+              );
+            } else {
+              filterParts.push(
+                `${vTrim},scale=${boxW}:${boxH}:force_original_aspect_ratio=${fitDir}${tailStr}[${tag}]`,
+              );
+            }
           } else {
+            // Standard full-frame clip: always normalize pixel format & timebase for bulletproof xfade
+            const xfadeNorm = inXfade
+              ? `,format=yuv420p,fps=${project.fps},setsar=1,settb=1/1000`
+              : needsAlpha
+                ? `,fps=${project.fps},setsar=1`
+                : `,format=yuv420p,fps=${project.fps},setsar=1`;
+
             if (project.fitMode === 'contain') {
               filterParts.push(
-                `${vTrim},scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:black${tailStr}[${tag}]`,
+                `${vTrim},scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:black${tailStr}${xfadeNorm}[${tag}]`,
               );
             } else if (project.fitMode === 'blur-bg') {
               filterParts.push(`${vTrim},split=2[vbg_${id}][vfg_${id}]`);
@@ -2220,55 +2584,77 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
               filterParts.push(
                 `[vfg_${id}]scale=${width}:${height}:force_original_aspect_ratio=decrease[vfgb_${id}]`,
               );
-              filterParts.push(`[vbgb_${id}][vfgb_${id}]overlay=(W-w)/2:(H-h)/2${tailStr}[${tag}]`);
+              filterParts.push(`[vbgb_${id}][vfgb_${id}]overlay=(W-w)/2:(H-h)/2${tailStr}${xfadeNorm}[${tag}]`);
             } else {
               filterParts.push(
-                `${vTrim},scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height}${tailStr}[${tag}]`,
+                `${vTrim},scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height}${tailStr}${xfadeNorm}[${tag}]`,
               );
             }
           }
 
-          return {clip, dur, tag, endSec: clip.startSec + dur, isStandardFullFrame: isCenteredDefault && !hasAnim};
+          return {
+            clip,
+            dur,
+            tag,
+            endSec: clip.startSec + dur,
+            canXfade: !hasAnim && (isCenteredDefault || inXfade),
+          };
         });
 
-        // Group standard full-frame contiguous/overlapping clips on the same track with xfade transitions
+        // Group contiguous/overlapping clips on the same track with xfade transitions
+        // Uses original clip timeline end (prevOrigEnd) so 3+ clip chains never drop transitions!
         let i = 0;
         while (i < prepared.length) {
           let chainTag = prepared[i].tag;
           const chainStart = prepared[i].clip.startSec;
           let chainDur = prepared[i].dur;
+          let prevOrigEnd = prepared[i].endSec;
           const leadClip = prepared[i].clip;
-          const canXfadeChain = prepared[i].isStandardFullFrame;
+          const canXfadeChain = prepared[i].canXfade;
+
+          clipAudioSync.set(leadClip.id, {startSec: chainStart, fadeInSec: 0, fadeOutSec: 0});
 
           while (
             canXfadeChain &&
             i + 1 < prepared.length &&
-            prepared[i + 1].isStandardFullFrame &&
+            prepared[i + 1].canXfade &&
             prepared[i].clip.transitionOut !== 'none' &&
-            prepared[i + 1].clip.startSec <= chainStart + chainDur + 0.08
+            prepared[i + 1].clip.startSec <= prevOrigEnd + 0.12
           ) {
             const cur = prepared[i];
             const nxt = prepared[i + 1];
-            const overlap = Math.max(0, chainStart + chainDur - nxt.clip.startSec);
+            const origOverlap = Math.max(0, prevOrigEnd - nxt.clip.startSec);
+            const rawTDur = origOverlap > 0.08 ? origOverlap : cur.clip.transitionDuration;
             const tDur = Math.max(
               0.1,
-              Math.min(
-                overlap > 0.08 ? overlap : cur.clip.transitionDuration,
-                chainDur - 0.05,
-                nxt.dur - 0.05,
-              ),
+              Math.min(rawTDur, chainDur - 0.06, nxt.dur - 0.06),
             );
-            const offset = Math.max(0, chainDur - tDur);
+            const offset = Math.max(0.02, chainDur - tDur);
             const mergedTag = `xchain_${clipTagSeq++}`;
             filterParts.push(
-              `[${chainTag}][${nxt.tag}]xfade=transition=${cur.clip.transitionOut}:duration=${tDur.toFixed(3)}:offset=${offset.toFixed(3)}[${mergedTag}]`,
+              `[${chainTag}][${nxt.tag}]xfade=transition=${cur.clip.transitionOut}:duration=${tDur.toFixed(3)}:offset=${offset.toFixed(3)},format=yuv420p,settb=1/1000[${mergedTag}]`,
             );
+
+            // Sync audio for both sides of the crossfade
+            const prevAud = clipAudioSync.get(cur.clip.id);
+            if (prevAud) {
+              prevAud.fadeOutSec = Math.max(prevAud.fadeOutSec, tDur);
+            }
+            const nxtEffectiveStart = chainStart + offset;
+            clipAudioSync.set(nxt.clip.id, {
+              startSec: nxtEffectiveStart,
+              fadeInSec: tDur,
+              fadeOutSec: 0,
+            });
+
             chainTag = mergedTag;
-            chainDur = chainDur + nxt.dur - tDur;
+            chainDur = offset + nxt.dur;
+            prevOrigEnd = nxt.endSec;
             i++;
           }
 
           const chainEnd = chainStart + chainDur;
+          effectiveDuration = Math.max(effectiveDuration, chainEnd);
           const shiftedTag = `vshift_${vStageIdx}`;
           const nextBase = `vbase_${++vStageIdx}`;
 
@@ -2339,6 +2725,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         }
       }
 
+      // Update base video canvas & audio silence to exact post-xfade duration (no trailing black frames)
+      totalDuration = Math.max(0.5, effectiveDuration);
+      filterParts[vBaseFilterIdx] = `color=c=black:s=${width}x${height}:r=${project.fps}:d=${totalDuration.toFixed(3)}[vbase0]`;
+
       // Build Multi-Track Audio Mix (base silence + all audible video clips + all audible audio clips)
       filterParts.push(`anullsrc=channel_layout=stereo:sample_rate=44100:d=${totalDuration.toFixed(3)}[abase]`);
       const audioTags: string[] = ['[abase]'];
@@ -2348,10 +2738,22 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         if (!isTrackAudible(clip.trackId) || clip.muted || clip.volume <= 0.01) continue;
         if (!fileHasAudio[clip.fileIndex]) continue;
         const speed = Math.min(2, Math.max(0.5, clip.speed));
-        const delayMs = Math.max(0, Math.round(clip.startSec * 1000));
+        const clipDur = Math.max(0.1, (clip.trimEnd - clip.trimStart) / speed);
+        const synced = clipAudioSync.get(clip.id);
+        const effectiveStart = synced ? synced.startSec : clip.startSec;
+        const delayMs = Math.max(0, Math.round(effectiveStart * 1000));
         const tag = `audv_${audSeq++}`;
+        const vFades: string[] = [];
+        if (synced && synced.fadeInSec > 0.05) {
+          vFades.push(`afade=t=in:st=0:d=${Math.min(clipDur * 0.45, synced.fadeInSec).toFixed(3)}`);
+        }
+        if (synced && synced.fadeOutSec > 0.05 && clipDur > synced.fadeOutSec) {
+          const outD = Math.min(clipDur * 0.45, synced.fadeOutSec);
+          vFades.push(`afade=t=out:st=${Math.max(0, clipDur - outD).toFixed(3)}:d=${outD.toFixed(3)}`);
+        }
+        const vFadeExpr = vFades.length > 0 ? `,${vFades.join(',')}` : '';
         filterParts.push(
-          `[${clip.fileIndex}:a]atrim=start=${clip.trimStart.toFixed(3)}:end=${clip.trimEnd.toFixed(3)},asetpts=PTS-STARTPTS,atempo=${speed.toFixed(4)},volume=${clip.volume.toFixed(2)},aformat=sample_rates=44100:channel_layouts=stereo,adelay=${delayMs}|${delayMs}[${tag}]`,
+          `[${clip.fileIndex}:a]atrim=start=${clip.trimStart.toFixed(3)}:end=${clip.trimEnd.toFixed(3)},asetpts=PTS-STARTPTS,atempo=${speed.toFixed(4)}${vFadeExpr},volume=${clip.volume.toFixed(2)},aformat=sample_rates=44100:channel_layouts=stereo,adelay=${delayMs}|${delayMs}[${tag}]`,
         );
         audioTags.push(`[${tag}]`);
       }

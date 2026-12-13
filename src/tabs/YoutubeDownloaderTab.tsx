@@ -48,6 +48,7 @@ interface DownloadQueueItem {
   downloadedBytes: number;
   totalBytes: number;
   speedBps: number;
+  engine?: string;
   filename?: string;
   error?: string;
   savedBlob?: {blob: Blob; filename: string};
@@ -66,7 +67,7 @@ const BATCH_PRESETS: Array<{
   {id: 'mp3', label: 'Nur Audio (MP3 320 kbps)', mode: 'mp3'},
 ];
 
-const MAX_CONCURRENT_DOWNLOADS = 2;
+const MAX_CONCURRENT_DOWNLOADS = 1;
 
 function isLikelyPlaylistUrl(raw: string): boolean {
   try {
@@ -204,7 +205,10 @@ export function YoutubeDownloaderTab() {
           } else {
             smoothedSpeed = 0;
           }
-          const speedBps = smoothedSpeed;
+          const speedBps =
+            st.status === 'downloading'
+              ? (st.speedBps && st.speedBps > 0 ? st.speedBps : smoothedSpeed)
+              : 0;
           prevBytes = st.downloadedBytes;
           prevTime = now;
 
@@ -215,6 +219,7 @@ export function YoutubeDownloaderTab() {
             downloadedBytes: st.downloadedBytes,
             totalBytes: st.totalBytes,
             speedBps,
+            engine: st.engine,
             filename: st.filename,
             error: st.error,
           });
@@ -638,14 +643,20 @@ export function YoutubeDownloaderTab() {
                             <p className="truncate text-xs font-semibold text-zinc-900 dark:text-zinc-100">
                               {item.title}
                             </p>
-                            <p className="truncate font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+                            <p className="truncate font-mono text-[11px] tabular-nums text-zinc-500 dark:text-zinc-400">
                               {item.qualityText} · {item.phaseLabel}
+                              {item.engine ? ` · ${item.engine}` : ''}
                               {item.totalBytes > 0
                                 ? ` (${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)})`
                                 : item.downloadedBytes > 0
                                   ? ` (${formatBytes(item.downloadedBytes)})`
                                   : ''}
                               {item.speedBps > 0 ? ` · ${formatBytes(item.speedBps)}/s` : ''}
+                              {item.status === 'downloading' &&
+                              item.speedBps > 1024 &&
+                              item.totalBytes > item.downloadedBytes
+                                ? ` · ETA ${formatDuration(Math.ceil((item.totalBytes - item.downloadedBytes) / item.speedBps))}`
+                                : ''}
                             </p>
                           </div>
                         </div>
