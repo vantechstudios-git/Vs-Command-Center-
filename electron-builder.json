@@ -10,6 +10,7 @@
   "files": [
     "dist/**/*",
     "dist-electron/**/*",
+    "build/icon.*",
     "package.json",
     "!**/node_modules/*/{CHANGELOG.md,README.md,README,readme.md,readme}",
     "!**/node_modules/*/{test,__tests__,tests,powered-test,example,examples}",
@@ -20,6 +21,7 @@
     "node_modules/@img/**/*"
   ],
   "win": {
+    "icon": "build/icon.ico",
     "target": [
       {
         "target": "nsis",
@@ -40,10 +42,12 @@
     "createStartMenuShortcut": true
   },
   "mac": {
+    "icon": "build/icon.png",
     "category": "public.app-category.video",
     "target": ["dmg", "zip"]
   },
   "linux": {
+    "icon": "build/icon.png",
     "category": "AudioVideo",
     "target": ["AppImage", "deb"]
   }

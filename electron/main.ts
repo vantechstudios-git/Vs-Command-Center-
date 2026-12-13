@@ -243,11 +243,15 @@ function registerIpcHandlers() {
 }
 
 async function createMainWindow(startUrl: string) {
+  const iconFile = process.platform === 'win32' ? 'build/icon.ico' : 'build/icon.png';
+  const iconPath = path.join(app.getAppPath(), iconFile);
+
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 920,
     minWidth: 1024,
     minHeight: 680,
+    icon: fs.existsSync(iconPath) ? iconPath : undefined,
     frame: false,
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'hidden',
     backgroundColor: '#09090b',

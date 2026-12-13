@@ -93,9 +93,11 @@ export function ElectronTitleBar({
     >
       {/* Left: Brand Mark & Active Workspace Context */}
       <div className="flex min-w-0 items-center gap-2.5">
-        <div className="flex h-5 w-5 shrink-0 items-center justify-center rounded border border-zinc-300 bg-zinc-950 text-[9px] font-bold tracking-tighter text-white dark:border-zinc-700 dark:bg-white dark:text-zinc-950">
-          VS
-        </div>
+        <img
+          src="/icon.svg"
+          alt="VsC"
+          className="h-5 w-5 shrink-0 rounded-[5px] border border-zinc-200 dark:border-zinc-800"
+        />
         <span className="truncate text-xs font-semibold tracking-tight text-zinc-950 dark:text-white">
           VS Command Center
         </span>
