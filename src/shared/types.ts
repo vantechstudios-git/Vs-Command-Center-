@@ -94,6 +94,7 @@ export interface YoutubeFormatOption {
   qualityLabel: string;
   hasVideo: boolean;
   hasAudio: boolean;
+  needsMux?: boolean;
   approxSizeBytes?: number;
 }
 
@@ -105,6 +106,48 @@ export interface YoutubeVideoInfo {
   thumbnailUrl: string;
   viewCount: string;
   formats: YoutubeFormatOption[];
+}
+
+export interface YoutubePlaylistVideo {
+  videoId: string;
+  url: string;
+  title: string;
+  author: string;
+  durationSeconds: number;
+  thumbnailUrl: string;
+  index: number;
+}
+
+export interface YoutubePlaylistInfo {
+  playlistId: string;
+  url: string;
+  title: string;
+  author: string;
+  thumbnailUrl: string;
+  videoCount: number;
+  videos: YoutubePlaylistVideo[];
+}
+
+export type YoutubeJobStatus =
+  | 'queued'
+  | 'downloading'
+  | 'muxing'
+  | 'transcoding'
+  | 'ready'
+  | 'saving'
+  | 'done'
+  | 'error'
+  | 'cancelled';
+
+export interface YoutubeJobProgress {
+  jobId: string;
+  status: YoutubeJobStatus;
+  phaseLabel: string;
+  progressPct: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  filename?: string;
+  error?: string;
 }
 
 export type UpscaleMode =
@@ -382,25 +425,6 @@ export interface ParticleEmitterConfig {
   lifetime: number;
 }
 
-export interface AiAnimateRigRequest {
-  prompt: string;
-  durationSec: number;
-  loop: boolean;
-  modelLabel: string;
-  rigMappings: Array<{
-    semanticName: string;
-    rawName: string;
-    description: string;
-    parentRawName: string | null;
-  }>;
-  currentScript?: RigAnimationScript;
-}
-
-export interface AiAnimateRigResponse {
-  script: RigAnimationScript;
-  notes: string;
-}
-
 // --- 3D Studio Material Support ---
 
 export type StudioTextureMapType = 'albedo' | 'bump' | 'roughness' | 'emissive';
@@ -449,6 +473,7 @@ export interface StudioMaterialPatch {
 export type TextureStyle = 'realistic' | 'stylized' | 'cartoon' | 'anime';
 
 export type TexturePattern =
+  | 'auto'
   | 'stone_brick'
   | 'wood_planks'
   | 'metal_scifi'
@@ -496,6 +521,7 @@ export interface TextureGenerateResponse {
   format: TextureExportFormat;
   seamless: boolean;
   style: TextureStyle;
+  promptNotes?: string;
   resolvedColors: {
     primary: string;
     secondary: string;

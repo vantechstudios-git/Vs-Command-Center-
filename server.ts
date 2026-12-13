@@ -2,7 +2,7 @@ import express from 'express';
 import type {Request, Response, NextFunction} from 'express';
 import multer from 'multer';
 import sharp from 'sharp';
-import {Ytdl, chooseFormat, Quality, parseVideoId} from '@distube/ytdl-core';
+import {Ytdl, chooseFormat, Quality, parsePlaylistId, parseVideoId} from '@distube/ytdl-core';
 import type {VideoFormat} from '@distube/ytdl-core';
 import {z} from 'zod';
 import {spawn, execFile} from 'node:child_process';
@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {GoogleGenAI, Type, ThinkingLevel} from '@google/genai';
+import {pipeline as streamPipeline} from 'node:stream/promises';
 import 'dotenv/config';
 import {generateProceduralTexture, processUploadedImageToTexture} from './server/textureEngine';
 
@@ -91,7 +91,7 @@ function sanitizeDownloadFilename(rawName: string, ext: string): string {
   return `${base}.${ext}`;
 }
 
-function isAllowedYoutubeUrl(raw: string): boolean {
+function isAllowedYoutubeUrl(raw: string, allowPlaylist = false): boolean {
   try {
     const parsed = new URL(raw);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
@@ -102,8 +102,10 @@ function isAllowedYoutubeUrl(raw: string): boolean {
       'm.youtube.com',
       'music.youtube.com',
       'youtu.be',
+      'www.youtu.be',
     ]);
     if (!allowedHosts.has(host)) return false;
+    if (allowPlaylist && parsePlaylistId(raw)) return true;
     return Boolean(parseVideoId(raw));
   } catch {
     return false;
@@ -240,117 +242,12 @@ const videoEditSchema = z.object({
   })).max(100).default([]),
 });
 
-const aiAnimateRigSchema = z.object({
-  prompt: z.string().trim().min(2).max(1500),
-  durationSec: z.coerce.number().min(0.4).max(30).default(2.4),
-  loop: z.boolean().default(true),
-  modelLabel: z.string().trim().max(120).default('Standard Charakter'),
-  rigMappings: z.array(z.object({
-    semanticName: z.string().trim().min(1).max(80),
-    rawName: z.string().trim().min(1).max(120),
-    description: z.string().trim().max(320).default(''),
-    parentRawName: z.string().nullable().default(null),
-  })).min(1).max(200),
-  currentScript: z.unknown().optional(),
-});
-
-const rigAnimationScriptResponseSchema = z.object({
-  notes: z.string().default(''),
-  script: z.object({
-    name: z.string().min(1).max(100),
-    durationSec: z.coerce.number().min(0.4).max(30),
-    loop: z.boolean(),
-    smoothing: z.coerce.number().min(0).max(1).optional(),
-    layout: z.object({
-      dist: z.coerce.number().min(0.25).max(16).optional(),
-      actorA: z.object({
-        pos: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]),
-        rotYDeg: z.coerce.number().optional(),
-        face: z.enum(['A', 'B']).optional(),
-      }).optional(),
-      actorB: z.object({
-        pos: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]),
-        rotYDeg: z.coerce.number().optional(),
-        face: z.enum(['A', 'B']).optional(),
-      }).optional(),
-    }).optional(),
-    tracks: z.array(z.object({
-      target: z.string().min(1).max(120),
-      easing: z.enum(['linear', 'easeIn', 'easeOut', 'easeInOut', 'bounce', 'smooth']).default('smooth'),
-      keyframes: z.array(z.object({
-        t: z.coerce.number().min(0).max(30),
-        rot: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]).optional(),
-        pos: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]).optional(),
-        scale: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]).optional(),
-      })).min(1).max(60),
-    })).max(80),
-    particles: z.array(z.object({
-      t: z.coerce.number().min(0).max(30),
-      target: z.string().min(1).max(120),
-      preset: z.enum(['sparks', 'smoke', 'aura', 'ember', 'snow']).default('sparks'),
-      count: z.coerce.number().int().min(4).max(300).default(30),
-      color: z.string().regex(/^#[0-9a-fA-F]{6}$/).default('#ffffff'),
-      size: z.coerce.number().min(0.02).max(1.5).optional(),
-      speed: z.coerce.number().min(0.1).max(15).optional(),
-      gravity: z.coerce.number().min(-15).max(15).optional(),
-      lifetime: z.coerce.number().min(0.2).max(6).optional(),
-    })).max(40).default([]),
-    objects: z.array(z.object({
-      id: z.string().min(1).max(64),
-      shape: z.enum(['sphere', 'box', 'cylinder', 'cone', 'torus', 'icosahedron']).default('sphere'),
-      tStart: z.coerce.number().min(0).max(30),
-      tEnd: z.coerce.number().min(0.05).max(30),
-      anchor: z.string().min(1).max(120).default('world'),
-      offset: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]).optional(),
-      radius: z.coerce.number().min(0.01).max(8).default(0.25),
-      scaleStart: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]).optional(),
-      scaleEnd: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]).optional(),
-      opacityStart: z.coerce.number().min(0).max(1).optional(),
-      opacityEnd: z.coerce.number().min(0).max(1).optional(),
-      color: z.string().regex(/^#[0-9a-fA-F]{6}$/).default('#ffffff'),
-      colorEnd: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
-      emissiveIntensity: z.coerce.number().min(0).max(5).optional(),
-      velocity: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]).optional(),
-      gravity: z.coerce.number().min(-30).max(30).optional(),
-      rotDeg: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]).optional(),
-      spinDegPerSec: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]).optional(),
-      wireframe: z.boolean().optional(),
-      additive: z.boolean().optional(),
-      count: z.coerce.number().int().min(1).max(60).optional(),
-      speed: z.coerce.number().min(0).max(40).optional(),
-      spreadDeg: z.coerce.number().min(0).max(180).optional(),
-    })).max(40).optional(),
-    swarms: z.array(z.object({
-      id: z.string().min(1).max(64),
-      shape: z.enum(['sphere', 'bullet', 'box', 'cone', 'icosahedron']).default('bullet'),
-      tStart: z.coerce.number().min(0).max(30),
-      tEnd: z.coerce.number().min(0.05).max(30),
-      from: z.string().min(1).max(120).default('@0,1.3,3.2'),
-      fromOffset: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]).optional(),
-      to: z.string().min(1).max(120).default('A'),
-      toOffset: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]).optional(),
-      pattern: z.enum(['stream', 'burst', 'rain', 'ring']).default('stream'),
-      count: z.coerce.number().int().min(1).max(600).default(100),
-      speed: z.coerce.number().min(0.5).max(80).default(14),
-      radius: z.coerce.number().min(0.01).max(1.0).default(0.045),
-      spreadDeg: z.coerce.number().min(0).max(180).default(10),
-      gravity: z.coerce.number().min(-30).max(30).default(0.8),
-      hit: z.enum(['none', 'ricochet', 'shatter', 'both']).default('both'),
-      collide: z.enum(['none', 'ground', 'A', 'B', 'AB']).default('A'),
-      color: z.string().regex(/^#[0-9a-fA-F]{6}$/).default('#facc15'),
-      emissiveIntensity: z.coerce.number().min(0).max(5).optional(),
-      lifetime: z.coerce.number().min(0.2).max(12).default(2.2),
-      shardsPerHit: z.coerce.number().int().min(1).max(16).default(5),
-      restitution: z.coerce.number().min(0.1).max(0.95).default(0.62),
-    })).max(20).optional(),
-  }),
-});
-
 const textureGenerateSchema = z.object({
   prompt: z.string().trim().max(400).default(''),
   style: z.enum(['realistic', 'stylized', 'cartoon', 'anime']).default('realistic'),
   styleBlend: z.coerce.number().min(0).max(100).default(0),
   pattern: z.enum([
+    'auto',
     'stone_brick',
     'wood_planks',
     'metal_scifi',
@@ -359,7 +256,7 @@ const textureGenerateSchema = z.object({
     'terrain_rock',
     'energy_marble',
     'abstract_noise',
-  ]).default('stone_brick'),
+  ]).default('auto'),
   resolution: z.coerce.number().refine((v) => v === 512 || v === 1024 || v === 2048).default(1024),
   seamless: z.boolean().default(true),
   seed: z.coerce.number().int().min(1).max(999999).default(42),
@@ -880,43 +777,133 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     try {
       const info = await ytdl.getInfo(url);
       const details = info.videoDetails;
-      const seenLabels = new Set<string>();
+      const usable = info.formats.filter(
+        (f: VideoFormat) => !f.isDrm && !f.isOtf && !f.isHLS,
+      );
 
-      const formats = info.formats
-        .filter((f: VideoFormat) => !f.isDrm && ((f.hasVideo && f.hasAudio) || (!f.hasVideo && f.hasAudio) || (f.hasVideo && f.container === 'mp4')))
-        .sort((a: VideoFormat, b: VideoFormat) => (b.height || 0) - (a.height || 0) || (b.audioBitrate || 0) - (a.audioBitrate || 0))
-        .reduce<Array<{
-          itag: number;
-          label: string;
-          container: string;
-          qualityLabel: string;
-          hasVideo: boolean;
-          hasAudio: boolean;
-          approxSizeBytes?: number;
-        }>>((acc, f: VideoFormat) => {
-          const qualityLabel = f.qualityLabel || (f.audioBitrate ? `${f.audioBitrate} kbps` : 'Standard');
-          const key = `${f.hasVideo}-${f.hasAudio}-${qualityLabel}-${f.container}`;
-          if (seenLabels.has(key)) return acc;
-          seenLabels.add(key);
+      const audioCandidates = usable
+        .filter((f: VideoFormat) => !f.hasVideo && f.hasAudio)
+        .sort((a: VideoFormat, b: VideoFormat) => {
+          const aMp4 = a.container === 'mp4' ? 1 : 0;
+          const bMp4 = b.container === 'mp4' ? 1 : 0;
+          if (aMp4 !== bMp4 && Math.abs((b.audioBitrate || 0) - (a.audioBitrate || 0)) < 32) {
+            return bMp4 - aMp4;
+          }
+          return (b.audioBitrate || 0) - (a.audioBitrate || 0);
+        });
+      const bestAudio = audioCandidates[0];
 
-          const typeLabel = f.hasVideo && f.hasAudio
-            ? `Video + Audio (${f.container.toUpperCase()})`
-            : f.hasVideo
-              ? `Video (${f.container.toUpperCase()}, ohne Ton)`
-              : `Nur Audio (${f.container.toUpperCase()})`;
+      type OutFmt = {
+        itag: number;
+        label: string;
+        container: string;
+        qualityLabel: string;
+        hasVideo: boolean;
+        hasAudio: boolean;
+        needsMux?: boolean;
+        approxSizeBytes?: number;
+      };
 
-          acc.push({
+      const videoResults: OutFmt[] = [];
+      const seenVideoQualities = new Set<string>();
+
+      // 1. Native progressive Video + Audio streams
+      const nativeMuxed = usable
+        .filter((f: VideoFormat) => f.hasVideo && f.hasAudio)
+        .sort((a: VideoFormat, b: VideoFormat) => (b.height || 0) - (a.height || 0) || (b.fps || 0) - (a.fps || 0));
+
+      for (const f of nativeMuxed) {
+        const qLabel = f.qualityLabel || (f.height ? `${f.height}p` : 'Standard');
+        const key = `${qLabel}-${f.container}`;
+        if (seenVideoQualities.has(key)) continue;
+        seenVideoQualities.add(key);
+        videoResults.push({
+          itag: f.itag,
+          label: `${qLabel} · Video + Audio (${(f.container || 'mp4').toUpperCase()})`,
+          container: f.container || 'mp4',
+          qualityLabel: qLabel,
+          hasVideo: true,
+          hasAudio: true,
+          needsMux: false,
+          approxSizeBytes: f.contentLength ? Number(f.contentLength) : undefined,
+        });
+      }
+
+      // 2. Adaptive high-res video streams paired with best audio via FFmpeg muxing
+      const adaptiveVideos = usable
+        .filter((f: VideoFormat) => f.hasVideo && !f.hasAudio)
+        .sort((a: VideoFormat, b: VideoFormat) => {
+          const hDiff = (b.height || 0) - (a.height || 0);
+          if (hDiff !== 0) return hDiff;
+          const fpsDiff = (b.fps || 0) - (a.fps || 0);
+          if (fpsDiff !== 0) return fpsDiff;
+          return (b.container === 'mp4' ? 1 : 0) - (a.container === 'mp4' ? 1 : 0);
+        });
+
+      const seenAdaptiveQuality = new Set<string>();
+      for (const f of adaptiveVideos) {
+        const qLabel = f.qualityLabel || (f.height ? `${f.height}p` : 'Video');
+        if (seenAdaptiveQuality.has(qLabel)) continue;
+        seenAdaptiveQuality.add(qLabel);
+
+        if (hasFfmpeg && bestAudio) {
+          // Skip duplicating exact same resolution if native progressive MP4 already exists
+          if (seenVideoQualities.has(`${qLabel}-mp4`)) continue;
+          const vBytes = f.contentLength ? Number(f.contentLength) : 0;
+          const aBytes = bestAudio.contentLength ? Number(bestAudio.contentLength) : 0;
+          videoResults.push({
             itag: f.itag,
-            label: `${qualityLabel} · ${typeLabel}`,
+            label: `${qLabel} · Video + Audio (MP4)`,
+            container: 'mp4',
+            qualityLabel: qLabel,
+            hasVideo: true,
+            hasAudio: true,
+            needsMux: true,
+            approxSizeBytes: vBytes > 0 ? vBytes + aBytes : undefined,
+          });
+        } else if (f.container === 'mp4') {
+          videoResults.push({
+            itag: f.itag,
+            label: `${qLabel} · Video (${(f.container || 'mp4').toUpperCase()}, ohne Ton)`,
             container: f.container || 'mp4',
-            qualityLabel,
-            hasVideo: f.hasVideo,
-            hasAudio: f.hasAudio,
+            qualityLabel: qLabel,
+            hasVideo: true,
+            hasAudio: false,
+            needsMux: false,
             approxSizeBytes: f.contentLength ? Number(f.contentLength) : undefined,
           });
-          return acc;
-        }, [])
-        .slice(0, 12);
+        }
+      }
+
+      // Sort all Video + Audio options highest resolution first
+      const parseResRank = (q: string) => {
+        const m = q.match(/(\d+)/);
+        const h = m ? Number(m[1]) : 0;
+        const fps60 = q.includes('60') ? 1 : 0;
+        return h * 10 + fps60;
+      };
+      videoResults.sort((a, b) => parseResRank(b.qualityLabel) - parseResRank(a.qualityLabel));
+
+      // 3. Audio-only streams
+      const audioResults: OutFmt[] = [];
+      const seenAudioKeys = new Set<string>();
+      for (const f of audioCandidates) {
+        const qLabel = f.audioBitrate ? `${f.audioBitrate} kbps` : 'Standard';
+        const key = `${qLabel}-${f.container}`;
+        if (seenAudioKeys.has(key)) continue;
+        seenAudioKeys.add(key);
+        audioResults.push({
+          itag: f.itag,
+          label: `${qLabel} · Nur Audio (${(f.container || 'mp4').toUpperCase()})`,
+          container: f.container || 'mp4',
+          qualityLabel: qLabel,
+          hasVideo: false,
+          hasAudio: true,
+          approxSizeBytes: f.contentLength ? Number(f.contentLength) : undefined,
+        });
+      }
+
+      const formats = [...videoResults.slice(0, 10), ...audioResults.slice(0, 6)];
 
       const bestThumb = details.thumbnails?.[details.thumbnails.length - 1]?.url || '';
 
@@ -941,6 +928,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     const url = typeof req.query.url === 'string' ? req.query.url.trim() : '';
     const mode = typeof req.query.mode === 'string' ? req.query.mode : 'video';
     const itagParam = typeof req.query.itag === 'string' ? Number(req.query.itag) : undefined;
+    const wantsMux = req.query.mux === '1';
 
     if (!isAllowedYoutubeUrl(url)) {
       res.status(400).json({error: 'Ungültige YouTube-URL.'});
@@ -984,16 +972,110 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         return;
       }
 
-      const chosenFormat = itagParam
-        ? info.formats.find((f: VideoFormat) => f.itag === itagParam && !f.isDrm)
-        : chooseFormat(info.formats, {
+      let chosenFormat = itagParam
+        ? info.formats.find((f: VideoFormat) => f.itag === itagParam && !f.isDrm && !f.isOtf)
+        : info.formats.find((f: VideoFormat) => f.hasAudio && f.hasVideo && !f.isDrm && !f.isOtf && (f.height || 0) >= 720);
+
+      if (!chosenFormat && !itagParam) {
+        // Prefer best adaptive MP4 <= 1080p for instant Video+Audio muxing, or fallback to native stream
+        const adaptiveCandidates = info.formats
+          .filter((f: VideoFormat) => f.hasVideo && !f.hasAudio && !f.isDrm && !f.isOtf && !f.isHLS)
+          .sort((a: VideoFormat, b: VideoFormat) => {
+            const aCap = (a.height || 0) <= 1080 ? 1 : 0;
+            const bCap = (b.height || 0) <= 1080 ? 1 : 0;
+            if (aCap !== bCap) return bCap - aCap;
+            const hDiff = (b.height || 0) - (a.height || 0);
+            if (hDiff !== 0) return hDiff;
+            return (b.container === 'mp4' ? 1 : 0) - (a.container === 'mp4' ? 1 : 0);
+          });
+        chosenFormat =
+          adaptiveCandidates[0] ||
+          chooseFormat(info.formats, {
             quality: Quality.Highest,
             filter: {hasAudio: true, hasVideo: true},
           });
+      }
 
       if (!chosenFormat) {
         res.status(404).json({error: 'Gewähltes Format nicht verfügbar.'});
         return;
+      }
+
+      const shouldMuxAudio =
+        chosenFormat.hasVideo && !chosenFormat.hasAudio && (wantsMux || !itagParam);
+
+      if (shouldMuxAudio) {
+        if (!hasFfmpeg) {
+          res.status(500).json({error: 'FFmpeg wird benötigt, um Video und Audio zusammenzuführen.'});
+          return;
+        }
+        const audioCandidates = info.formats
+          .filter((f: VideoFormat) => !f.hasVideo && f.hasAudio && !f.isDrm && !f.isOtf && !f.isHLS)
+          .sort((a: VideoFormat, b: VideoFormat) => {
+            const aMp4 = a.container === 'mp4' ? 1 : 0;
+            const bMp4 = b.container === 'mp4' ? 1 : 0;
+            if (aMp4 !== bMp4 && Math.abs((b.audioBitrate || 0) - (a.audioBitrate || 0)) < 32) {
+              return bMp4 - aMp4;
+            }
+            return (b.audioBitrate || 0) - (a.audioBitrate || 0);
+          });
+        const audioFormat = audioCandidates[0];
+        if (!audioFormat) {
+          res.status(404).json({error: 'Kein passender Audio-Stream zum Muxen gefunden.'});
+          return;
+        }
+
+        const jobId = crypto.randomUUID();
+        const tempVideo = path.join(OUTPUT_DIR, `${jobId}_v.${chosenFormat.container || 'mp4'}`);
+        const tempAudio = path.join(OUTPUT_DIR, `${jobId}_a.${audioFormat.container || 'm4a'}`);
+        const tempOut = path.join(OUTPUT_DIR, `${jobId}_muxed.mp4`);
+
+        try {
+          await Promise.all([
+            streamPipeline(
+              ytdl.download(info, {format: chosenFormat}),
+              fs.createWriteStream(tempVideo),
+            ),
+            streamPipeline(
+              ytdl.download(info, {format: audioFormat}),
+              fs.createWriteStream(tempAudio),
+            ),
+          ]);
+
+          const vArgs =
+            chosenFormat.container === 'mp4'
+              ? ['-c:v', 'copy']
+              : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p'];
+          const aArgs =
+            audioFormat.container === 'mp4'
+              ? ['-c:a', 'copy']
+              : ['-c:a', 'aac', '-b:a', '192k'];
+
+          await runFfmpeg([
+            '-y',
+            '-i', tempVideo,
+            '-i', tempAudio,
+            '-map', '0:v:0',
+            '-map', '1:a:0',
+            ...vArgs,
+            ...aArgs,
+            '-movflags', '+faststart',
+            tempOut,
+          ]);
+
+          const stat = await fsp.stat(tempOut);
+          const downloadName = sanitizeDownloadFilename(info.videoDetails.title || 'youtube_video', 'mp4');
+          res.setHeader('Content-Type', 'video/mp4');
+          res.setHeader('X-Output-Size', String(stat.size));
+          res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+          res.sendFile(tempOut, async () => {
+            await Promise.all([safeUnlink(tempVideo), safeUnlink(tempAudio), safeUnlink(tempOut)]);
+          });
+          return;
+        } catch (muxErr) {
+          await Promise.all([safeUnlink(tempVideo), safeUnlink(tempAudio), safeUnlink(tempOut)]);
+          throw muxErr;
+        }
       }
 
       const ext = chosenFormat.container || 'mp4';
@@ -1014,6 +1096,520 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         res.status(502).json({error: err instanceof Error ? err.message : 'Download fehlgeschlagen.'});
       }
     }
+  });
+
+  // 5b. YouTube Playlist Extractor
+  app.post('/api/youtube/playlist', async (req: Request, res: Response) => {
+    const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    if (!isAllowedYoutubeUrl(url, true)) {
+      res.status(400).json({error: 'Bitte eine gültige YouTube-Playlist-URL eingeben (z. B. ?list=PL...).'});
+      return;
+    }
+
+    const playlistId = parsePlaylistId(url);
+    if (!playlistId) {
+      res.status(400).json({
+        error: 'Keine gültige Playlist-ID gefunden. Hinweis: Private Listen wie „Später ansehen“ (WL) oder automatische Mixes (RD...) werden von YouTube nicht öffentlich bereitgestellt.',
+      });
+      return;
+    }
+
+    try {
+      const pl = await ytdl.getPlaylist(url, {limit: 100});
+      const videos = (pl.videos || []).map((v, idx) => ({
+        videoId: v.id,
+        url: v.url || `https://www.youtube.com/watch?v=${v.id}`,
+        title: v.title || `Video ${idx + 1}`,
+        author: v.author?.name || pl.author?.name || 'Unbekannt',
+        durationSeconds: Number(v.lengthSeconds || 0),
+        thumbnailUrl: v.thumbnails?.[v.thumbnails.length - 1]?.url || '',
+        index: idx + 1,
+      }));
+
+      res.json({
+        playlistId: pl.id || playlistId,
+        url: pl.url || url,
+        title: pl.title || 'YouTube Playlist',
+        author: pl.author?.name || 'Unbekannt',
+        thumbnailUrl:
+          pl.thumbnails?.[pl.thumbnails.length - 1]?.url ||
+          videos[0]?.thumbnailUrl ||
+          '',
+        videoCount: pl.videoCount ?? videos.length,
+        videos,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Playlist konnte nicht geladen werden.';
+      res.status(502).json({
+        error: `Playlist-Abruf fehlgeschlagen (${msg}).`,
+      });
+    }
+  });
+
+  // 5c. Tracked YouTube Download & Muxing Jobs (Live Progress Bars)
+  interface ServerYoutubeJob {
+    jobId: string;
+    status: 'queued' | 'downloading' | 'muxing' | 'transcoding' | 'ready' | 'done' | 'error' | 'cancelled';
+    phaseLabel: string;
+    progressPct: number;
+    downloadedBytes: number;
+    totalBytes: number;
+    filename?: string;
+    filePath?: string;
+    mimeType?: string;
+    error?: string;
+    tempFiles: string[];
+    abortController: AbortController;
+    activeProc?: ReturnType<typeof spawn>;
+    createdAt: number;
+  }
+
+  const youtubeJobs = new Map<string, ServerYoutubeJob>();
+
+  const cleanupYoutubeJobFiles = async (job: ServerYoutubeJob) => {
+    await Promise.all(job.tempFiles.map((p) => safeUnlink(p)));
+    job.tempFiles = [];
+    if (job.filePath) {
+      await safeUnlink(job.filePath);
+      job.filePath = undefined;
+    }
+  };
+
+  const runFfmpegWithProgress = (
+    job: ServerYoutubeJob,
+    args: string[],
+    durationSec: number,
+    pctStart: number,
+    pctEnd: number,
+  ): Promise<void> =>
+    new Promise((resolve, reject) => {
+      if (job.abortController.signal.aborted) {
+        reject(new Error('Abgebrochen'));
+        return;
+      }
+      const ff = spawn('ffmpeg', ['-progress', 'pipe:1', '-nostats', ...args], {
+        shell: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      job.activeProc = ff;
+      let errTail = '';
+      let stdoutBuf = '';
+      const totalUs = Math.max(1_000_000, durationSec * 1_000_000);
+
+      ff.stdout.on('data', (chunk: Buffer) => {
+        stdoutBuf += chunk.toString();
+        const lines = stdoutBuf.split('\n');
+        stdoutBuf = lines.pop() || '';
+        for (const line of lines) {
+          const [k, v] = line.split('=');
+          if (k === 'out_time_us' || k === 'out_time_ms') {
+            const us = Number(v);
+            if (Number.isFinite(us) && us >= 0) {
+              const frac = Math.max(0, Math.min(1, us / totalUs));
+              job.progressPct = Math.round(pctStart + (pctEnd - pctStart) * frac);
+            }
+          } else if (k === 'progress' && v?.trim() === 'end') {
+            job.progressPct = pctEnd;
+          }
+        }
+      });
+
+      ff.stderr.on('data', (chunk: Buffer) => {
+        errTail = (errTail + chunk.toString()).slice(-1800);
+      });
+
+      ff.on('error', reject);
+      ff.on('close', (code) => {
+        job.activeProc = undefined;
+        if (job.abortController.signal.aborted) {
+          reject(new Error('Download abgebrochen.'));
+          return;
+        }
+        if (code === 0) resolve();
+        else reject(new Error(errTail.trim() || `FFmpeg beendet mit Code ${code}`));
+      });
+    });
+
+  const downloadTrackedStream = async (
+    job: ServerYoutubeJob,
+    stream: NodeJS.ReadableStream,
+    destPath: string,
+    onChunk: (bytes: number) => void,
+  ): Promise<void> => {
+    const ws = fs.createWriteStream(destPath);
+    stream.on('data', (chunk: Buffer | string) => {
+      onChunk(typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length);
+    });
+    const onAbort = () => {
+      const destroyable = stream as unknown as {destroy?: (err?: Error) => void};
+      destroyable.destroy?.(new Error('Aborted'));
+      ws.destroy();
+    };
+    job.abortController.signal.addEventListener('abort', onAbort, {once: true});
+    try {
+      await streamPipeline(stream, ws);
+    } finally {
+      job.abortController.signal.removeEventListener('abort', onAbort);
+    }
+  };
+
+  async function executeYoutubeJob(
+    job: ServerYoutubeJob,
+    params: {url: string; mode: 'video' | 'mp3'; itag?: number; mux?: boolean; maxHeight?: number},
+  ) {
+    try {
+      job.status = 'downloading';
+      job.phaseLabel = 'Lese Video-Metadaten…';
+      job.progressPct = 2;
+
+      const info = await ytdl.getInfo(params.url, {signal: job.abortController.signal});
+      if (job.abortController.signal.aborted) return;
+
+      const durationSec = Number(info.videoDetails.lengthSeconds || 0);
+      const baseTitle = info.videoDetails.title || 'youtube_video';
+
+      if (params.mode === 'mp3') {
+        const audioCandidates = info.formats
+          .filter((f: VideoFormat) => !f.hasVideo && f.hasAudio && !f.isDrm && !f.isOtf && !f.isHLS)
+          .sort((a: VideoFormat, b: VideoFormat) => (b.audioBitrate || 0) - (a.audioBitrate || 0));
+        const bestAudio = audioCandidates[0];
+        if (!bestAudio) throw new Error('Kein Audio-Stream gefunden.');
+
+        const tempAudio = path.join(OUTPUT_DIR, `${job.jobId}_src.${bestAudio.container || 'm4a'}`);
+        const tempOut = path.join(OUTPUT_DIR, `${job.jobId}.mp3`);
+        job.tempFiles.push(tempAudio, tempOut);
+
+        const totalA = Number(bestAudio.contentLength || 0);
+        job.totalBytes = totalA;
+        job.phaseLabel = 'Lade Audio-Stream…';
+
+        let loadedA = 0;
+        const aStream = ytdl.download(info, {format: bestAudio, signal: job.abortController.signal});
+        await downloadTrackedStream(job, aStream, tempAudio, (n) => {
+          loadedA += n;
+          job.downloadedBytes = loadedA;
+          if (totalA > 0) {
+            job.progressPct = Math.min(65, Math.max(4, Math.round((loadedA / totalA) * 65)));
+          } else {
+            job.progressPct = Math.min(60, Math.round(4 + (loadedA / (1024 * 1024)) * 6));
+          }
+        });
+
+        if (job.abortController.signal.aborted) return;
+        job.status = 'transcoding';
+        job.phaseLabel = 'Konvertiere zu MP3 (320 kbps)…';
+        job.progressPct = 66;
+
+        await runFfmpegWithProgress(
+          job,
+          ['-y', '-i', tempAudio, '-vn', '-c:a', 'libmp3lame', '-b:a', '320k', tempOut],
+          durationSec,
+          66,
+          99,
+        );
+
+        await safeUnlink(tempAudio);
+        const stat = await fsp.stat(tempOut);
+        job.filename = sanitizeDownloadFilename(baseTitle, 'mp3');
+        job.filePath = tempOut;
+        job.mimeType = 'audio/mpeg';
+        job.totalBytes = stat.size;
+        job.downloadedBytes = stat.size;
+        job.progressPct = 100;
+        job.phaseLabel = 'Bereit zum Speichern';
+        job.status = 'ready';
+        return;
+      }
+
+      // Video mode (single itag OR maxHeight preset for playlists/quick download)
+      const usable = info.formats.filter((f: VideoFormat) => !f.isDrm && !f.isOtf && !f.isHLS);
+      let chosenFormat = params.itag
+        ? usable.find((f: VideoFormat) => f.itag === params.itag)
+        : undefined;
+
+      if (!chosenFormat) {
+        const capH = params.maxHeight || 1080;
+        const nativeMatch = usable
+          .filter((f: VideoFormat) => f.hasVideo && f.hasAudio && (f.height || 0) <= capH)
+          .sort((a: VideoFormat, b: VideoFormat) => (b.height || 0) - (a.height || 0) || (b.fps || 0) - (a.fps || 0))[0];
+
+        const adaptiveMatch = usable
+          .filter((f: VideoFormat) => f.hasVideo && !f.hasAudio && (f.height || 0) <= capH)
+          .sort((a: VideoFormat, b: VideoFormat) => {
+            const hDiff = (b.height || 0) - (a.height || 0);
+            if (hDiff !== 0) return hDiff;
+            const fpsDiff = (b.fps || 0) - (a.fps || 0);
+            if (fpsDiff !== 0) return fpsDiff;
+            return (b.container === 'mp4' ? 1 : 0) - (a.container === 'mp4' ? 1 : 0);
+          })[0];
+
+        // Prefer high-res adaptive (+ audio mux) whenever it beats native progressive (or when native <= 360p)
+        if (adaptiveMatch && (!nativeMatch || (adaptiveMatch.height || 0) > (nativeMatch.height || 0))) {
+          chosenFormat = adaptiveMatch;
+        } else {
+          chosenFormat =
+            nativeMatch ||
+            adaptiveMatch ||
+            chooseFormat(usable, {quality: Quality.Highest, filter: {hasAudio: true, hasVideo: true}});
+        }
+      }
+
+      if (!chosenFormat) throw new Error('Kein passendes Video-Format verfügbar.');
+
+      const shouldMuxAudio =
+        chosenFormat.hasVideo && !chosenFormat.hasAudio && (params.mux !== false || !params.itag);
+
+      if (shouldMuxAudio && hasFfmpeg) {
+        const audioCandidates = usable
+          .filter((f: VideoFormat) => !f.hasVideo && f.hasAudio)
+          .sort((a: VideoFormat, b: VideoFormat) => {
+            const aMp4 = a.container === 'mp4' ? 1 : 0;
+            const bMp4 = b.container === 'mp4' ? 1 : 0;
+            if (aMp4 !== bMp4 && Math.abs((b.audioBitrate || 0) - (a.audioBitrate || 0)) < 32) {
+              return bMp4 - aMp4;
+            }
+            return (b.audioBitrate || 0) - (a.audioBitrate || 0);
+          });
+        const audioFormat = audioCandidates[0];
+        if (!audioFormat) throw new Error('Kein passender Audio-Stream zum Muxen gefunden.');
+
+        const tempVideo = path.join(OUTPUT_DIR, `${job.jobId}_v.${chosenFormat.container || 'mp4'}`);
+        const tempAudio = path.join(OUTPUT_DIR, `${job.jobId}_a.${audioFormat.container || 'm4a'}`);
+        const tempOut = path.join(OUTPUT_DIR, `${job.jobId}_muxed.mp4`);
+        job.tempFiles.push(tempVideo, tempAudio, tempOut);
+
+        const vTotal = Number(chosenFormat.contentLength || 0);
+        const aTotal = Number(audioFormat.contentLength || 0);
+        job.totalBytes = vTotal > 0 ? vTotal + aTotal : 0;
+        job.phaseLabel = `Lade ${chosenFormat.qualityLabel || `${chosenFormat.height || ''}p`} Video + Audio…`;
+
+        let vLoaded = 0;
+        let aLoaded = 0;
+        const updateDlPct = () => {
+          const sum = vLoaded + aLoaded;
+          job.downloadedBytes = sum;
+          if (job.totalBytes > 0) {
+            job.progressPct = Math.min(75, Math.max(4, Math.round((sum / job.totalBytes) * 75)));
+          } else {
+            job.progressPct = Math.min(70, Math.round(4 + (sum / (1024 * 1024)) * 3));
+          }
+        };
+
+        await Promise.all([
+          downloadTrackedStream(
+            job,
+            ytdl.download(info, {format: chosenFormat, signal: job.abortController.signal}),
+            tempVideo,
+            (n) => {
+              vLoaded += n;
+              updateDlPct();
+            },
+          ),
+          downloadTrackedStream(
+            job,
+            ytdl.download(info, {format: audioFormat, signal: job.abortController.signal}),
+            tempAudio,
+            (n) => {
+              aLoaded += n;
+              updateDlPct();
+            },
+          ),
+        ]);
+
+        if (job.abortController.signal.aborted) return;
+
+        job.status = 'muxing';
+        job.phaseLabel = 'FFmpeg Audio-Muxing (MP4)…';
+        job.progressPct = 76;
+
+        const vArgs =
+          chosenFormat.container === 'mp4'
+            ? ['-c:v', 'copy']
+            : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p'];
+        const aArgs =
+          audioFormat.container === 'mp4'
+            ? ['-c:a', 'copy']
+            : ['-c:a', 'aac', '-b:a', '192k'];
+
+        await runFfmpegWithProgress(
+          job,
+          ['-y', '-i', tempVideo, '-i', tempAudio, '-map', '0:v:0', '-map', '1:a:0', ...vArgs, ...aArgs, '-movflags', '+faststart', tempOut],
+          durationSec,
+          76,
+          99,
+        );
+
+        await Promise.all([safeUnlink(tempVideo), safeUnlink(tempAudio)]);
+        const stat = await fsp.stat(tempOut);
+        job.filename = sanitizeDownloadFilename(baseTitle, 'mp4');
+        job.filePath = tempOut;
+        job.mimeType = 'video/mp4';
+        job.totalBytes = stat.size;
+        job.downloadedBytes = stat.size;
+        job.progressPct = 100;
+        job.phaseLabel = 'Bereit zum Speichern';
+        job.status = 'ready';
+        return;
+      }
+
+      // Single stream fallback (progressive or audio-only)
+      const ext = chosenFormat.container || 'mp4';
+      const tempOut = path.join(OUTPUT_DIR, `${job.jobId}_single.${ext}`);
+      job.tempFiles.push(tempOut);
+      const total = Number(chosenFormat.contentLength || 0);
+      job.totalBytes = total;
+      job.phaseLabel = `Lade Stream (${chosenFormat.qualityLabel || ext.toUpperCase()})…`;
+
+      let loaded = 0;
+      await downloadTrackedStream(
+        job,
+        ytdl.download(info, {format: chosenFormat, signal: job.abortController.signal}),
+        tempOut,
+        (n) => {
+          loaded += n;
+          job.downloadedBytes = loaded;
+          if (total > 0) {
+            job.progressPct = Math.min(99, Math.max(4, Math.round((loaded / total) * 99)));
+          } else {
+            job.progressPct = Math.min(95, Math.round(4 + (loaded / (1024 * 1024)) * 3));
+          }
+        },
+      );
+
+      if (job.abortController.signal.aborted) return;
+      const stat = await fsp.stat(tempOut);
+      job.filename = sanitizeDownloadFilename(baseTitle, ext);
+      job.filePath = tempOut;
+      job.mimeType = ext === 'webm' ? 'video/webm' : ext === 'mp4' ? 'video/mp4' : 'application/octet-stream';
+      job.totalBytes = stat.size;
+      job.downloadedBytes = stat.size;
+      job.progressPct = 100;
+      job.phaseLabel = 'Bereit zum Speichern';
+      job.status = 'ready';
+    } catch (err) {
+      await cleanupYoutubeJobFiles(job);
+      if (job.abortController.signal.aborted || job.status === 'cancelled') {
+        job.status = 'cancelled';
+        job.phaseLabel = 'Abgebrochen';
+        return;
+      }
+      job.status = 'error';
+      job.error = err instanceof Error ? err.message : 'Download fehlgeschlagen.';
+      job.phaseLabel = 'Fehler';
+    }
+  }
+
+  // Periodic cleanup for uncollected YouTube jobs (> 15 min)
+  setInterval(async () => {
+    const cutoff = Date.now() - 15 * 60 * 1000;
+    for (const [id, job] of youtubeJobs.entries()) {
+      if (job.createdAt < cutoff && job.status !== 'downloading' && job.status !== 'muxing' && job.status !== 'transcoding') {
+        await cleanupYoutubeJobFiles(job);
+        youtubeJobs.delete(id);
+      }
+    }
+  }, 60 * 1000).unref();
+
+  app.post('/api/youtube/jobs', async (req: Request, res: Response) => {
+    const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const mode = req.body?.mode === 'mp3' ? 'mp3' : 'video';
+    const itag = typeof req.body?.itag === 'number' ? req.body.itag : undefined;
+    const mux = typeof req.body?.mux === 'boolean' ? req.body.mux : undefined;
+    const maxHeight = typeof req.body?.maxHeight === 'number' ? req.body.maxHeight : undefined;
+
+    if (!isAllowedYoutubeUrl(url)) {
+      res.status(400).json({error: 'Ungültige YouTube-Video-URL.'});
+      return;
+    }
+
+    const jobId = crypto.randomUUID();
+    const job: ServerYoutubeJob = {
+      jobId,
+      status: 'downloading',
+      phaseLabel: 'Starte Download…',
+      progressPct: 1,
+      downloadedBytes: 0,
+      totalBytes: 0,
+      tempFiles: [],
+      abortController: new AbortController(),
+      createdAt: Date.now(),
+    };
+    youtubeJobs.set(jobId, job);
+
+    void executeYoutubeJob(job, {url, mode, itag, mux, maxHeight});
+
+    res.status(202).json({
+      jobId: job.jobId,
+      status: job.status,
+      phaseLabel: job.phaseLabel,
+      progressPct: job.progressPct,
+      downloadedBytes: job.downloadedBytes,
+      totalBytes: job.totalBytes,
+    });
+  });
+
+  app.get('/api/youtube/jobs/:jobId', (req: Request, res: Response) => {
+    const job = youtubeJobs.get(req.params.jobId);
+    if (!job) {
+      res.status(404).json({error: 'Download-Job nicht gefunden.'});
+      return;
+    }
+    res.json({
+      jobId: job.jobId,
+      status: job.status,
+      phaseLabel: job.phaseLabel,
+      progressPct: job.progressPct,
+      downloadedBytes: job.downloadedBytes,
+      totalBytes: job.totalBytes,
+      filename: job.filename,
+      error: job.error,
+    });
+  });
+
+  app.get('/api/youtube/jobs/:jobId/file', async (req: Request, res: Response) => {
+    const job = youtubeJobs.get(req.params.jobId);
+    if (!job || job.status !== 'ready' || !job.filePath) {
+      res.status(404).json({error: 'Datei noch nicht bereit oder bereits entfernt.'});
+      return;
+    }
+
+    const filePath = job.filePath;
+    const filename = job.filename || 'youtube_video.mp4';
+    const stat = await fsp.stat(filePath).catch(() => null);
+    if (!stat) {
+      res.status(404).json({error: 'Temporäre Datei nicht mehr vorhanden.'});
+      return;
+    }
+
+    res.setHeader('Content-Type', job.mimeType || 'application/octet-stream');
+    res.setHeader('Content-Length', String(stat.size));
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.sendFile(filePath, async () => {
+      job.status = 'done';
+      await cleanupYoutubeJobFiles(job);
+      youtubeJobs.delete(job.jobId);
+    });
+  });
+
+  app.delete('/api/youtube/jobs/:jobId', async (req: Request, res: Response) => {
+    const job = youtubeJobs.get(req.params.jobId);
+    if (!job) {
+      res.status(404).json({error: 'Job nicht gefunden.'});
+      return;
+    }
+    job.status = 'cancelled';
+    job.phaseLabel = 'Abgebrochen';
+    job.abortController.abort();
+    if (job.activeProc) {
+      try {
+        job.activeProc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+    await cleanupYoutubeJobFiles(job);
+    youtubeJobs.delete(job.jobId);
+    res.json({ok: true});
   });
 
   // 6. Video Upscaler (Anime4K-inspired multi-stage filter pipeline + HQx + CAS)
@@ -1466,400 +2062,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     }
   });
 
-  // 8. 3D Animation Studio — LLM Rig Animation Script Generator (Gemini)
-  app.post('/api/3d/animate-script', async (req: Request, res: Response) => {
-    const parsed = aiAnimateRigSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({error: 'Ungültige Rig- oder Prompt-Daten für die KI-Animation.'});
-      return;
-    }
-
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      res.status(503).json({
-        error: 'GEMINI_API_KEY ist nicht konfiguriert. Bitte API-Key in Settings > Secrets hinterlegen.',
-      });
-      return;
-    }
-
-    const {prompt, durationSec, loop, modelLabel, rigMappings, currentScript} = parsed.data;
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
-
-    const rigGlossary = rigMappings
-      .map(
-        (b) =>
-          `- semanticName: "${b.semanticName}" (rawBone: "${b.rawName}", parent: ${b.parentRawName || 'root'}) — Erklärung: ${b.description || 'Keine Beschreibung hinterlegt'}`,
-      )
-      .join('\n');
-
-    const systemInstruction = `Du bist ein erfahrener 3D-Character-Animator und VFX Technical Director.
-Deine Aufgabe ist es, ein sauberes, direkt ausführbares VSA-Animationsscript (JSON) für ein 3D-Rig zu erzeugen.
-
-WICHTIGE REGELN FÜR SZENE, KONTAKT-DISTANZEN & SCRIPT-FORMAT:
-1. FIGUREN-DIMENSIONEN & EXAKTE KONTAKT-ABSTÄNDE (DAMIT SCHLÄGE WIRKLICH TREFFEN!):
-   - Körpermaße: Höhe 1.80m | Schulter-Höhe 1.45m | Brustkorb-Front z=+0.11m (y≈1.38m) | Kopf-Zentrum y≈1.70m | Schultern bei x=±0.23m | Armlänge 0.61m | Beinlänge 0.92m.
-   - Bei zwei Figuren (Modell A links nach +X, Modell B rechts nach -X) bestimmt "layout.dist" bzw. Track "DIST" den exakten Zentrum-zu-Zentrum-Abstand:
-     * NICHT < 0.68m (sonst clippen die Körper ineinander)!
-     * Direkter Faust-Treffer (Brust/Kopf): 0.72 - 0.80m | Unterarm-Block: 0.96 - 1.04m | Faust-gegen-Faust Clash (gestreckt, Treffpunkt x=0): 1.38 - 1.44m | Tritt-Treffer: 0.78 - 0.90m | Kampf-Guard: 1.25 - 1.40m | Knockback: 1.55 - 2.20m | Kugelhagel: 2.60 - 3.80m.
-   - PRÄZISES ZIELEN AUF DIE MITTE (z=0) & TREFFERHÖHE:
-     * Vorbeuge-Summe (huefte+wirbelsaeule+brustkorb rot X) moderat halten (~+10..+18°, NICHT +45°); Brust-Treffer: oberarm rot X=-94..-102° | Kopf-Treffer: oberarm rot X=-116..-124°, unterarm rot X=-6°.
-     * Seitliche Zentrierung (Summe brustkorb rot Y + oberarm rot Z ≈ 20..26°): Rechter Schlag -> brustkorb rot Y=+14..+18° + rechter_oberarm rot Z=+8..+12° | Linker Schlag -> brustkorb rot Y=-14..-18° + linker_oberarm rot Z=-8..-12°.
-     * Rückstoß-Timing: Verteidiger steht beim Treffer-Keyframe noch aufrecht und schnellt erst ~0.16s danach zurück.
-   - Nutze für Kampf-Annäherung bevorzugt Track target="DIST" (mit keyframes [{t, pos:[meter,0,0]}]) und "A.root"/"B.root", sowie "huefte.pos" nur für Höhe (dy) statt großer Z-Verschiebung.
-2. BONE-TRACKS & SMOOTHING:
-   - Verwende in "tracks[].target" und "particles[].target" (sofern nicht "world", "DIST", "A.root", "B.root") ausschließlich die exakten "semanticName"-Werte aus dem Rig-Wörterbuch!
-   - "rot": [rx, ry, rz] sind RELATIVE Euler-Winkel in GRAD bezogen auf die Ruhepose.
-   - "pos": [dx, dy, dz] ist optional für Wurzel-/Hüft-Verschiebung in Metern.
-   - Wenn eine Figur beim Kugelhagel unerschütterlich stehen bleiben soll ("nicht mal zucken"), lasse ihre Bone-Tracks weg oder halte sie konstant (0,0,0).
-   - Nutze "smoothing": 0.85 (0..1) und "easing": "smooth" für flüssige C1-Catmull-Rom-Sequenzen statt abgehackter Einzel-Keyframes.
-3. TEMPORÄRE 3D-OBJEKTE ("objects"):
-   - Für Explosionen aus Sphären, Schockwellen-Ringe (shape="torus"), Energiekugeln oder Cluster (count=12..30, speed=2..5, scaleStart/scaleEnd, opacityStart=1, opacityEnd=0, additive=true, emissiveIntensity=1.5..3).
-4. MASSEN-OBJEKTE & KOLLISION ("swarms"):
-   - Für Kugelhagel, Geschosssalven oder Splitterregen bis 600 Objekte gleichzeitig!
-   - Beispiel Kugelhagel auf Modell A: shape="bullet" oder "sphere", from="@0,1.3,3.5", to="A", pattern="stream", count=180..300, speed=14..20, radius=0.04..0.07, spreadDeg=10..14, hit="both" (prallt mit Funken ab UND zerschellt in 3D-Splitter!), collide="A", shardsPerHit=5..8.
-5. Wenn "loop": true ist, sollten Start- und End-Keyframe möglichst nahtlos ineinander übergehen.
-6. Antworte ausschließlich mit dem strukturierten JSON gemäß Schema.`;
-
-    const userPrompt = [
-      `Modell: ${modelLabel}`,
-      `Gewünschte Dauer: ${durationSec} Sekunden, Loop: ${loop ? 'ja' : 'nein'}`,
-      `Anweisung des Nutzers: ${prompt}`,
-      '',
-      'Rig-Wörterbuch (Zugewiesene Namen & Erklärungen):',
-      rigGlossary,
-      currentScript
-        ? `\nOptionaler aktueller Script-Kontext (zum Erweitern/Anpassen falls gewünscht):\n${JSON.stringify(currentScript).slice(0, 2500)}`
-        : '',
-    ].join('\n');
-
-    try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: userPrompt,
-        config: {
-          systemInstruction,
-          thinkingConfig: {thinkingLevel: ThinkingLevel.LOW},
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              notes: {
-                type: Type.STRING,
-                description: 'Kurze deutsche Erklärung der erzeugten Animation, Positionierung und Effekte.',
-              },
-              script: {
-                type: Type.OBJECT,
-                properties: {
-                  name: {type: Type.STRING},
-                  durationSec: {type: Type.NUMBER},
-                  loop: {type: Type.BOOLEAN},
-                  smoothing: {type: Type.NUMBER},
-                  layout: {
-                    type: Type.OBJECT,
-                    properties: {
-                      dist: {type: Type.NUMBER},
-                      actorA: {
-                        type: Type.OBJECT,
-                        properties: {
-                          pos: {type: Type.ARRAY, items: {type: Type.NUMBER}},
-                          rotYDeg: {type: Type.NUMBER},
-                          face: {type: Type.STRING},
-                        },
-                        required: ['pos'],
-                      },
-                      actorB: {
-                        type: Type.OBJECT,
-                        properties: {
-                          pos: {type: Type.ARRAY, items: {type: Type.NUMBER}},
-                          rotYDeg: {type: Type.NUMBER},
-                          face: {type: Type.STRING},
-                        },
-                        required: ['pos'],
-                      },
-                    },
-                  },
-                  tracks: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        target: {type: Type.STRING},
-                        easing: {type: Type.STRING},
-                        keyframes: {
-                          type: Type.ARRAY,
-                          items: {
-                            type: Type.OBJECT,
-                            properties: {
-                              t: {type: Type.NUMBER},
-                              rot: {type: Type.ARRAY, items: {type: Type.NUMBER}},
-                              pos: {type: Type.ARRAY, items: {type: Type.NUMBER}},
-                              scale: {type: Type.ARRAY, items: {type: Type.NUMBER}},
-                            },
-                            required: ['t'],
-                          },
-                        },
-                      },
-                      required: ['target', 'keyframes'],
-                    },
-                  },
-                  particles: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        t: {type: Type.NUMBER},
-                        target: {type: Type.STRING},
-                        preset: {type: Type.STRING},
-                        count: {type: Type.INTEGER},
-                        color: {type: Type.STRING},
-                      },
-                      required: ['t', 'target', 'preset', 'count', 'color'],
-                    },
-                  },
-                  objects: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        id: {type: Type.STRING},
-                        shape: {type: Type.STRING},
-                        tStart: {type: Type.NUMBER},
-                        tEnd: {type: Type.NUMBER},
-                        anchor: {type: Type.STRING},
-                        offset: {type: Type.ARRAY, items: {type: Type.NUMBER}},
-                        radius: {type: Type.NUMBER},
-                        scaleStart: {type: Type.ARRAY, items: {type: Type.NUMBER}},
-                        scaleEnd: {type: Type.ARRAY, items: {type: Type.NUMBER}},
-                        opacityStart: {type: Type.NUMBER},
-                        opacityEnd: {type: Type.NUMBER},
-                        color: {type: Type.STRING},
-                        colorEnd: {type: Type.STRING},
-                        emissiveIntensity: {type: Type.NUMBER},
-                        gravity: {type: Type.NUMBER},
-                        rotDeg: {type: Type.ARRAY, items: {type: Type.NUMBER}},
-                        additive: {type: Type.BOOLEAN},
-                        count: {type: Type.INTEGER},
-                        speed: {type: Type.NUMBER},
-                        spreadDeg: {type: Type.NUMBER},
-                      },
-                      required: ['id', 'shape', 'tStart', 'tEnd', 'anchor', 'radius', 'color'],
-                    },
-                  },
-                  swarms: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        id: {type: Type.STRING},
-                        shape: {type: Type.STRING},
-                        tStart: {type: Type.NUMBER},
-                        tEnd: {type: Type.NUMBER},
-                        from: {type: Type.STRING},
-                        to: {type: Type.STRING},
-                        pattern: {type: Type.STRING},
-                        count: {type: Type.INTEGER},
-                        speed: {type: Type.NUMBER},
-                        radius: {type: Type.NUMBER},
-                        spreadDeg: {type: Type.NUMBER},
-                        gravity: {type: Type.NUMBER},
-                        hit: {type: Type.STRING},
-                        collide: {type: Type.STRING},
-                        color: {type: Type.STRING},
-                        emissiveIntensity: {type: Type.NUMBER},
-                        lifetime: {type: Type.NUMBER},
-                        shardsPerHit: {type: Type.INTEGER},
-                      },
-                      required: ['id', 'shape', 'tStart', 'tEnd', 'from', 'to', 'pattern', 'count', 'speed', 'radius', 'hit', 'collide', 'color'],
-                    },
-                  },
-                },
-                required: ['name', 'durationSec', 'loop', 'tracks', 'particles'],
-              },
-            },
-            required: ['notes', 'script'],
-          },
-        },
-      });
-
-      const rawJson = (response.text ?? '{}').trim();
-      const decoded = JSON.parse(rawJson) as Record<string, unknown>;
-      // Sanitize partial arrays/enums returned by model before strict Zod parse
-      const rawScript = (decoded.script as Record<string, unknown>) || {};
-      const rawTracks = Array.isArray(rawScript.tracks) ? rawScript.tracks : [];
-      const sanitizedTracks = rawTracks
-        .filter((tr): tr is Record<string, unknown> => Boolean(tr && typeof tr === 'object'))
-        .map((tr) => ({
-          target: String(tr.target || ''),
-          easing: ['linear', 'easeIn', 'easeOut', 'easeInOut', 'bounce', 'smooth'].includes(String(tr.easing))
-            ? String(tr.easing)
-            : 'smooth',
-          keyframes: (Array.isArray(tr.keyframes) ? tr.keyframes : [])
-            .filter((kf): kf is Record<string, unknown> => Boolean(kf && typeof kf === 'object'))
-            .map((kf) => ({
-              t: Math.max(0, Math.min(30, Number(kf.t ?? 0))),
-              ...(Array.isArray(kf.rot) && kf.rot.length >= 3
-                ? {rot: [Number(kf.rot[0]), Number(kf.rot[1]), Number(kf.rot[2])] as [number, number, number]}
-                : {}),
-              ...(Array.isArray(kf.pos) && kf.pos.length >= 3
-                ? {pos: [Number(kf.pos[0]), Number(kf.pos[1]), Number(kf.pos[2])] as [number, number, number]}
-                : {}),
-              ...(Array.isArray(kf.scale) && kf.scale.length >= 3
-                ? {scale: [Number(kf.scale[0]), Number(kf.scale[1]), Number(kf.scale[2])] as [number, number, number]}
-                : {}),
-            }))
-            .sort((a, b) => a.t - b.t),
-        }))
-        .filter((tr) => tr.target.length > 0 && tr.keyframes.length > 0);
-
-      const rawParticles = Array.isArray(rawScript.particles) ? rawScript.particles : [];
-      const sanitizedParticles = rawParticles
-        .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
-        .map((p) => ({
-          t: Math.max(0, Math.min(30, Number(p.t ?? 0))),
-          target: String(p.target || 'world'),
-          preset: ['sparks', 'smoke', 'aura', 'ember', 'snow'].includes(String(p.preset))
-            ? String(p.preset)
-            : 'sparks',
-          count: Math.max(4, Math.min(300, Math.round(Number(p.count ?? 28)))),
-          color: /^#[0-9a-fA-F]{6}$/.test(String(p.color || '')) ? String(p.color) : '#ffffff',
-        }));
-
-      const rawLayout = rawScript.layout && typeof rawScript.layout === 'object'
-        ? (rawScript.layout as Record<string, unknown>)
-        : null;
-      const sanitizeActorPlacement = (raw: unknown) => {
-        if (!raw || typeof raw !== 'object') return undefined;
-        const r = raw as Record<string, unknown>;
-        if (!Array.isArray(r.pos) || r.pos.length < 3) return undefined;
-        const faceRaw = String(r.face || '').toUpperCase();
-        return {
-          pos: [Number(r.pos[0]) || 0, Number(r.pos[1]) || 0, Number(r.pos[2]) || 0] as [number, number, number],
-          ...(r.rotYDeg !== undefined && Number.isFinite(Number(r.rotYDeg)) ? {rotYDeg: Number(r.rotYDeg)} : {}),
-          ...(faceRaw === 'A' || faceRaw === 'B' ? {face: faceRaw as 'A' | 'B'} : {}),
-        };
-      };
-      const sanitizedLayout = rawLayout
-        ? {
-            ...(rawLayout.dist !== undefined && Number.isFinite(Number(rawLayout.dist))
-              ? {dist: Math.max(0.25, Math.min(16, Number(rawLayout.dist)))}
-              : {}),
-            ...(sanitizeActorPlacement(rawLayout.actorA) ? {actorA: sanitizeActorPlacement(rawLayout.actorA)} : {}),
-            ...(sanitizeActorPlacement(rawLayout.actorB) ? {actorB: sanitizeActorPlacement(rawLayout.actorB)} : {}),
-          }
-        : undefined;
-
-      const rawObjects = Array.isArray(rawScript.objects) ? rawScript.objects : [];
-      const sanitizedObjects = rawObjects
-        .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === 'object'))
-        .map((o, idx) => {
-          const t0 = Math.max(0, Math.min(29.8, Number(o.tStart ?? 0)));
-          const t1 = Math.max(t0 + 0.05, Math.min(30, Number(o.tEnd ?? t0 + 1)));
-          const toNum3 = (val: unknown): [number, number, number] | undefined =>
-            Array.isArray(val) && val.length >= 3
-              ? [Number(val[0]) || 0, Number(val[1]) || 0, Number(val[2]) || 0]
-              : undefined;
-          const shapeStr = String(o.shape || 'sphere').toLowerCase();
-          return {
-            id: String(o.id || `obj_${idx + 1}`).slice(0, 64),
-            shape: ['sphere', 'box', 'cylinder', 'cone', 'torus', 'icosahedron'].includes(shapeStr)
-              ? shapeStr
-              : 'sphere',
-            tStart: t0,
-            tEnd: t1,
-            anchor: String(o.anchor || 'world').slice(0, 120),
-            ...(toNum3(o.offset) ? {offset: toNum3(o.offset)} : {}),
-            radius: Math.max(0.01, Math.min(8, Number(o.radius ?? 0.25))),
-            ...(toNum3(o.scaleStart) ? {scaleStart: toNum3(o.scaleStart)} : {}),
-            ...(toNum3(o.scaleEnd) ? {scaleEnd: toNum3(o.scaleEnd)} : {}),
-            ...(o.opacityStart !== undefined ? {opacityStart: Math.max(0, Math.min(1, Number(o.opacityStart)))} : {}),
-            ...(o.opacityEnd !== undefined ? {opacityEnd: Math.max(0, Math.min(1, Number(o.opacityEnd)))} : {}),
-            color: /^#[0-9a-fA-F]{6}$/.test(String(o.color || '')) ? String(o.color) : '#ffffff',
-            ...( /^#[0-9a-fA-F]{6}$/.test(String(o.colorEnd || '')) ? {colorEnd: String(o.colorEnd)} : {}),
-            ...(o.emissiveIntensity !== undefined
-              ? {emissiveIntensity: Math.max(0, Math.min(5, Number(o.emissiveIntensity)))}
-              : {}),
-            ...(o.gravity !== undefined ? {gravity: Math.max(-30, Math.min(30, Number(o.gravity)))} : {}),
-            ...(toNum3(o.rotDeg) ? {rotDeg: toNum3(o.rotDeg)} : {}),
-            ...(typeof o.additive === 'boolean' ? {additive: o.additive} : {}),
-            ...(o.count !== undefined ? {count: Math.max(1, Math.min(60, Math.round(Number(o.count) || 1)))} : {}),
-            ...(o.speed !== undefined ? {speed: Math.max(0, Math.min(40, Number(o.speed)))} : {}),
-            ...(o.spreadDeg !== undefined ? {spreadDeg: Math.max(0, Math.min(180, Number(o.spreadDeg)))} : {}),
-          };
-        });
-
-      const rawSwarms = Array.isArray(rawScript.swarms) ? rawScript.swarms : [];
-      const sanitizedSwarms = rawSwarms
-        .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
-        .map((s, idx) => {
-          const t0 = Math.max(0, Math.min(29.8, Number(s.tStart ?? 0)));
-          const t1 = Math.max(t0 + 0.05, Math.min(30, Number(s.tEnd ?? t0 + 2)));
-          const shapeStr = String(s.shape || 'bullet').toLowerCase();
-          const patStr = String(s.pattern || 'stream').toLowerCase();
-          const hitStr = String(s.hit || 'both').toLowerCase();
-          const colTarget = String(s.collide || 'A').toUpperCase();
-          return {
-            id: String(s.id || `swarm_${idx + 1}`).slice(0, 64),
-            shape: ['sphere', 'bullet', 'box', 'cone', 'icosahedron'].includes(shapeStr) ? shapeStr : 'bullet',
-            tStart: t0,
-            tEnd: t1,
-            from: String(s.from || '@0,1.3,3.2').slice(0, 120),
-            to: String(s.to || 'A').slice(0, 120),
-            pattern: ['stream', 'burst', 'rain', 'ring'].includes(patStr) ? patStr : 'stream',
-            count: Math.max(1, Math.min(600, Math.round(Number(s.count ?? 120)))),
-            speed: Math.max(0.5, Math.min(80, Number(s.speed ?? 14))),
-            radius: Math.max(0.01, Math.min(1, Number(s.radius ?? 0.045))),
-            spreadDeg: Math.max(0, Math.min(180, Number(s.spreadDeg ?? 10))),
-            gravity: Math.max(-30, Math.min(30, Number(s.gravity ?? 0.8))),
-            hit: ['none', 'ricochet', 'shatter', 'both'].includes(hitStr) ? hitStr : 'both',
-            collide: ['NONE', 'GROUND', 'A', 'B', 'AB'].includes(colTarget)
-              ? colTarget === 'GROUND'
-                ? 'ground'
-                : colTarget === 'NONE'
-                  ? 'none'
-                  : colTarget
-              : 'A',
-            color: /^#[0-9a-fA-F]{6}$/.test(String(s.color || '')) ? String(s.color) : '#facc15',
-            ...(s.emissiveIntensity !== undefined
-              ? {emissiveIntensity: Math.max(0, Math.min(5, Number(s.emissiveIntensity)))}
-              : {}),
-            lifetime: Math.max(0.2, Math.min(12, Number(s.lifetime ?? 2.2))),
-            shardsPerHit: Math.max(1, Math.min(16, Math.round(Number(s.shardsPerHit ?? 5)))),
-            restitution: Math.max(0.1, Math.min(0.95, Number(s.restitution ?? 0.62))),
-          };
-        });
-
-      const validated = rigAnimationScriptResponseSchema.parse({
-        notes: typeof decoded.notes === 'string' ? decoded.notes : 'KI-Animationsscript generiert.',
-        script: {
-          name: String(rawScript.name || prompt.slice(0, 48) || 'KI Animation'),
-          durationSec: Math.max(0.4, Math.min(30, Number(rawScript.durationSec || durationSec))),
-          loop: typeof rawScript.loop === 'boolean' ? rawScript.loop : loop,
-          ...(rawScript.smoothing !== undefined && Number.isFinite(Number(rawScript.smoothing))
-            ? {smoothing: Math.max(0, Math.min(1, Number(rawScript.smoothing)))}
-            : {smoothing: 0.85}),
-          ...(sanitizedLayout && Object.keys(sanitizedLayout).length > 0 ? {layout: sanitizedLayout} : {}),
-          tracks: sanitizedTracks,
-          particles: sanitizedParticles,
-          ...(sanitizedObjects.length > 0 ? {objects: sanitizedObjects} : {}),
-          ...(sanitizedSwarms.length > 0 ? {swarms: sanitizedSwarms} : {}),
-        },
-      });
-
-      res.json(validated);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'KI-Animationsscript fehlgeschlagen.';
-      res.status(502).json({error: message});
-    }
-  });
-
-  // 9. Texture Generator (Procedural PBR / Stylized / Cartoon / Anime + True H+V Seamless + PNG/WebP)
+  // 8. Texture Generator (Procedural PBR/Cartoon/Anime + True H+V Seamless + PNG/WebP)
   app.post('/api/texture/generate', async (req: Request, res: Response) => {
     const parsed = textureGenerateSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -1882,10 +2085,12 @@ WICHTIGE REGELN FÜR SZENE, KONTAKT-DISTANZEN & SCRIPT-FORMAT:
         format: opts.exportFormat,
         seamless: opts.seamless,
         style: opts.style,
+        promptNotes: result.promptNotes,
         resolvedColors: result.resolvedColors,
       });
     } catch (err) {
-      res.status(500).json({error: err instanceof Error ? err.message : 'Textur-Synthese fehlgeschlagen.'});
+      const msg = err instanceof Error ? err.message : 'Textur-Synthese fehlgeschlagen.';
+      res.status(500).json({error: msg});
     }
   });
 

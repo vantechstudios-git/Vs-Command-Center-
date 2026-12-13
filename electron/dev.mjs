@@ -1,13 +1,33 @@
 import {spawn} from 'node:child_process';
 import http from 'node:http';
+import {createRequire} from 'node:module';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {buildElectronMain} from './build-main.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
-const isWin = process.platform === 'win32';
-const npxCmd = isWin ? 'npx.cmd' : 'npx';
-const npmCmd = isWin ? 'npm.cmd' : 'npm';
+const require = createRequire(import.meta.url);
+
+function resolveElectronBinary() {
+  try {
+    const electronPath = require('electron');
+    if (typeof electronPath === 'string' && electronPath.length > 0) {
+      return electronPath;
+    }
+  } catch {
+    // not installed
+  }
+  console.error(
+    '[Electron Dev] Paket "electron" fehlt. Bitte zuerst ausführen: npm install -D electron electron-builder',
+  );
+  process.exit(1);
+}
+
+function resolveTsxCli() {
+  const tsxPkgJson = require.resolve('tsx/package.json', {paths: [rootDir]});
+  return path.join(path.dirname(tsxPkgJson), 'dist/cli.mjs');
+}
 
 function waitForHealth(url, timeoutMs = 30000) {
   const startedAt = Date.now();
@@ -35,23 +55,15 @@ function waitForHealth(url, timeoutMs = 30000) {
   });
 }
 
-function runSyncLike(cmd, args) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, {cwd: rootDir, stdio: 'inherit'});
-    child.on('exit', (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(`${cmd} ${args.join(' ')} exited with ${code}`));
-    });
-    child.on('error', reject);
-  });
-}
-
 async function main() {
+  const electronBinary = resolveElectronBinary();
+  const tsxCli = resolveTsxCli();
+
   console.log('[Electron Dev] Building main & preload bundles...');
-  await runSyncLike(npmCmd, ['run', 'electron:build-main']);
+  await buildElectronMain();
 
   console.log('[Electron Dev] Starting VS Command Center backend on http://127.0.0.1:3000...');
-  const serverProc = spawn(npxCmd, ['tsx', 'server.ts'], {
+  const serverProc = spawn(process.execPath, [tsxCli, path.join(rootDir, 'server.ts')], {
     cwd: rootDir,
     stdio: 'inherit',
     env: {...process.env, PORT: '3000'},
@@ -66,7 +78,7 @@ async function main() {
   await waitForHealth('http://127.0.0.1:3000/api/health');
   console.log('[Electron Dev] Launching frameless Electron window...');
 
-  const electronProc = spawn(npxCmd, ['electron', '.'], {
+  const electronProc = spawn(electronBinary, ['.'], {
     cwd: rootDir,
     stdio: 'inherit',
     env: {...process.env, ELECTRON_DEV_URL: 'http://127.0.0.1:3000'},

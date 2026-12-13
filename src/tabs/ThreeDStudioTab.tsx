@@ -8,7 +8,6 @@ import {
   Pause,
   RotateCcw,
   Upload,
-  Wand2,
   Code2,
   Sliders,
   Flame,
@@ -33,7 +32,6 @@ import {
   Palette,
   X,
 } from 'lucide-react';
-import {commandAdapter} from '../core/runtimeAdapter';
 import type {
   ParticleEmitterConfig,
   ParticlePreset,
@@ -101,13 +99,6 @@ const PARTICLE_PRESETS: Array<{id: ParticlePreset; label: string; defaultColor: 
   {id: 'snow', label: 'Schnee / Drift', defaultColor: '#f4f4f5'},
 ];
 
-const AI_PROMPT_EXAMPLES = [
-  'Kugelhagel auf Modell A der komplett regungslos stehen bleibt während alles abprallt und zerschellt',
-  'Enge Nahkampf-Kombo (DIST 1.1m) mit gewaltiger Sphären-Explosion und Druckwellen-Ring',
-  'Stolzer Siegessprung mit ausgebreiteten Armen und weißen Funken an beiden Händen',
-  'Dynamische Kampf-Bereitschaft mit erhobener Deckung und Rauch unter den Füßen',
-];
-
 const _scratchPos = new THREE.Vector3();
 
 export function ThreeDStudioTab() {
@@ -144,12 +135,7 @@ export function ThreeDStudioTab() {
   const [poseRot, setPoseRot] = useState<[number, number, number]>([0, 0, 0]);
   const [posePos, setPosePos] = useState<[number, number, number]>([0, 0, 0]);
 
-  // AI Script Generator & Web-Gemini Context Block Modal state
-  const [aiPrompt, setAiPrompt] = useState('');
-  const [aiDuration, setAiDuration] = useState(2.4);
-  const [aiLoop, setAiLoop] = useState(true);
-  const [aiLoading, setAiLoading] = useState(false);
-  const [aiFeedback, setAiFeedback] = useState<{ok: boolean; msg: string} | null>(null);
+  // Web-Gemini Context Block Modal state (VSCacode copy/paste)
   const [copiedPromptSchema, setCopiedPromptSchema] = useState(false);
   const [contextModalOpen, setContextModalOpen] = useState(false);
   const [contextBlockText, setContextBlockText] = useState('');
@@ -1222,69 +1208,6 @@ export function ThreeDStudioTab() {
     }
   };
 
-  const handleGenerateAiScript = async () => {
-    if (!aiPrompt.trim() || mappings.length === 0) return;
-    setAiLoading(true);
-    setAiFeedback(null);
-    try {
-      const combinedMappings = hasModelB
-        ? [
-            ...mappings.map((m) => ({
-              semanticName: `A.${m.semanticName}`,
-              rawName: m.rawName,
-              description: `[Modell A links] ${m.description}`,
-              parentRawName: m.parentRawName,
-            })),
-            ...mappingsB.map((m) => ({
-              semanticName: `B.${m.semanticName}`,
-              rawName: m.rawName,
-              description: `[Modell B rechts] ${m.description}`,
-              parentRawName: m.parentRawName,
-            })),
-          ]
-        : mappings.map((m) => ({
-            semanticName: m.semanticName,
-            rawName: m.rawName,
-            description: m.description,
-            parentRawName: m.parentRawName,
-          }));
-
-      const res = await commandAdapter.generateRigAnimationScript({
-        prompt: aiPrompt.trim(),
-        durationSec: aiDuration,
-        loop: aiLoop,
-        modelLabel: hasModelB ? `${modelLabel} vs ${modelBLabel}` : modelLabel,
-        rigMappings: combinedMappings,
-      });
-      capturePoseCrossfade(0.24);
-      ensureModelBIfNeeded(res.script);
-      if (res.script.layout?.dist) {
-        setDefaultDuoDist(res.script.layout.dist);
-        defaultDuoDistRef.current = res.script.layout.dist;
-      }
-      if (res.script.smoothing !== undefined) {
-        setSequenceSmoothing(res.script.smoothing);
-        sequenceSmoothingRef.current = res.script.smoothing;
-      }
-      setActiveScript(res.script);
-      setScriptText(formatScriptText(res.script));
-      setScriptError(null);
-      setAiFeedback({ok: true, msg: res.notes || `Script "${res.script.name}" angewendet.`});
-      playheadRef.current = 0;
-      setPlayhead(0);
-      setPlaying(true);
-      dynamicEngineRef.current?.clearSimulation();
-      particleSysRef.current?.clear();
-    } catch (err) {
-      setAiFeedback({
-        ok: false,
-        msg: err instanceof Error ? err.message : 'KI-Animation konnte nicht erstellt werden.',
-      });
-    } finally {
-      setAiLoading(false);
-    }
-  };
-
   const openWebGeminiContextModal = async () => {
     const doc = buildWebGeminiContextBlock({
       modelALabel: modelLabel,
@@ -1863,7 +1786,7 @@ export function ThreeDStudioTab() {
           <div className="grid grid-cols-5 gap-1 rounded-lg border border-zinc-200 p-1 dark:border-zinc-800">
             {[
               {id: 'rig', label: 'Rig', icon: Bone},
-              {id: 'ai-script', label: 'KI & Script', icon: Wand2},
+              {id: 'ai-script', label: 'Script', icon: Code2},
               {id: 'manual', label: 'Manuell', icon: Sliders},
               {id: 'particles', label: 'Partikel', icon: Flame},
               {id: 'materials', label: 'Material', icon: Palette},
@@ -1921,7 +1844,7 @@ export function ThreeDStudioTab() {
                       Rig-Namen & Erklärungen {hasModelB ? `(Modell ${activeSlot})` : ''}
                     </h3>
                     <p className="text-[11px] text-zinc-500">
-                      KI & VSCacode nutzen diese Namen & Achsen-Erklärungen direkt.
+                      VSCacode &amp; Rig-Profile nutzen diese Namen &amp; Achsen-Erklärungen direkt.
                     </p>
                   </div>
                   <div className="flex items-center gap-1">
@@ -2056,7 +1979,7 @@ export function ThreeDStudioTab() {
                               if (activeSlot === 'B' && hasModelB) setMappingsB(updater);
                               else setMappings(updater);
                             }}
-                            placeholder="Erklärung für KI (Funktion, Drehachsen, Grenzen...)"
+                            placeholder="Erklärung für VSCacode-Kontext (Funktion, Drehachsen, Grenzen...)"
                             className="w-full rounded border border-zinc-200 bg-white px-2 py-1 text-[11px] text-zinc-600 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300"
                           />
                         </div>
@@ -2067,89 +1990,9 @@ export function ThreeDStudioTab() {
               </div>
             )}
 
-            {/* TAB 2: KI-Animation & LLM Script DSL */}
+            {/* TAB 2: VSCacode & JSON Script DSL */}
             {studioTab === 'ai-script' && (
               <div className="space-y-4">
-                <div className="space-y-2.5 border-b border-zinc-200 pb-4 dark:border-zinc-800">
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
-                      Per KI-Script animieren
-                    </h3>
-                    <span className="text-[11px] text-zinc-500">
-                      Nutzt {mappings.length} benannte Rig-Teile
-                    </span>
-                  </div>
-
-                  <textarea
-                    rows={3}
-                    value={aiPrompt}
-                    onChange={(e) => setAiPrompt(e.target.value)}
-                    placeholder="Beschreibe die gewünschte Bewegung (z.B. 'Die Figur soll stolz winken, den Kopf neigen und Funken an der rechten Hand erzeugen')..."
-                    className="w-full rounded-lg border border-zinc-300 bg-white p-2.5 text-xs dark:border-zinc-700 dark:bg-zinc-900"
-                  />
-
-                  <div className="flex flex-wrap gap-1">
-                    {AI_PROMPT_EXAMPLES.map((ex) => (
-                      <button
-                        key={ex}
-                        type="button"
-                        onClick={() => setAiPrompt(ex)}
-                        className="rounded border border-zinc-200 px-2 py-1 text-left text-[10px] text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900"
-                      >
-                        {ex.slice(0, 44)}…
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-3 text-xs">
-                      <label className="flex items-center gap-1.5 text-[11px] text-zinc-500">
-                        Dauer (s)
-                        <input
-                          type="number"
-                          min={0.5}
-                          max={20}
-                          step={0.2}
-                          value={aiDuration}
-                          onChange={(e) => setAiDuration(Math.max(0.5, Number(e.target.value)))}
-                          className="w-16 rounded border border-zinc-300 bg-white px-2 py-1 font-mono text-xs text-zinc-900 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
-                        />
-                      </label>
-                      <label className="flex items-center gap-1.5 text-[11px] text-zinc-600 dark:text-zinc-300">
-                        <input
-                          type="checkbox"
-                          checked={aiLoop}
-                          onChange={(e) => setAiLoop(e.target.checked)}
-                          className="accent-zinc-950 dark:accent-white"
-                        />
-                        Loop
-                      </label>
-                    </div>
-
-                    <button
-                      type="button"
-                      disabled={aiLoading || !aiPrompt.trim()}
-                      onClick={handleGenerateAiScript}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-zinc-950 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
-                    >
-                      {aiLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Wand2 className="h-3.5 w-3.5" />}
-                      {aiLoading ? 'Generiere Script…' : 'KI-Script erzeugen'}
-                    </button>
-                  </div>
-
-                  {aiFeedback && (
-                    <div
-                      className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-[11px] ${
-                        aiFeedback.ok
-                          ? 'border-zinc-300 bg-zinc-50 text-zinc-800 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200'
-                          : 'border-red-300 bg-red-50/50 text-red-700 dark:border-red-900 dark:bg-red-950/30 dark:text-red-300'
-                      }`}
-                    >
-                      {aiFeedback.ok ? <Check className="h-3.5 w-3.5 shrink-0 mt-0.5" /> : <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5" />}
-                      <span>{aiFeedback.msg}</span>
-                    </div>
-                  )}
-                </div>
 
                 {/* Live VSCacode / JSON Script DSL Editor */}
                 <div className="space-y-2">

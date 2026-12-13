@@ -54,6 +54,7 @@ const STYLE_STOPS: Array<{id: TextureStyle; label: string; blend: number; hint: 
 ];
 
 const PATTERN_OPTIONS: Array<{id: TexturePattern; label: string}> = [
+  {id: 'auto', label: 'Auto (Direkt aus Prompt)'},
   {id: 'stone_brick', label: 'Stein & Ziegel'},
   {id: 'wood_planks', label: 'Holz & Maserung'},
   {id: 'metal_scifi', label: 'Sci-Fi & Metall'},
@@ -65,19 +66,22 @@ const PATTERN_OPTIONS: Array<{id: TexturePattern; label: string}> = [
 ];
 
 const PROMPT_PRESETS = [
-  {label: 'Moos-Steinmauer', prompt: 'Moosbewachsene mittelalterliche Steinmauer', pattern: 'stone_brick' as TexturePattern, p: '#6c7466', s: '#3a522c', a: '#90b852'},
-  {label: 'Cyberpunk Panzer', prompt: 'Dunkle Cyberpunk Metallplatte mit Neon-Linien', pattern: 'metal_scifi' as TexturePattern, p: '#2c405c', s: '#121826', a: '#38d6f5'},
-  {label: 'Eichenholz', prompt: 'Alte dunkle Eichenholz Planken', pattern: 'wood_planks' as TexturePattern, p: '#946640', s: '#4c301c', a: '#c09060'},
-  {label: 'Magma Risse', prompt: 'Glühende Lava und Basalt Risse', pattern: 'energy_marble' as TexturePattern, p: '#2a1e20', s: '#120e10', a: '#ff761c'},
-  {label: 'Drachen-Schuppen', prompt: 'Smaragdgrüne Drachenschuppen', pattern: 'organic_scales' as TexturePattern, p: '#4a7a5c', s: '#1c3627', a: '#8ce08e'},
+  {label: 'Kirschblüten Wasser', prompt: 'Japanische Kirschblüten auf türkisem Teichwasser', pattern: 'auto' as TexturePattern, p: '#1f6f8b', s: '#0d3b4c', a: '#fda4af'},
+  {label: 'Cyberpunk Platine', prompt: 'Dunkle Cyberpunk Platine mit Neon Cyan Leiterbahnen', pattern: 'auto' as TexturePattern, p: '#141e2e', s: '#090d16', a: '#22d3ee'},
+  {label: 'Goldene Honigwaben', prompt: 'Glänzende goldene Bienenwaben mit warmem Honig', pattern: 'auto' as TexturePattern, p: '#d97706', s: '#78350f', a: '#fde047'},
+  {label: 'Rostiges Wellblech', prompt: 'Altes rostiges Wellblech mit Einschusslöchern und Kratzern', pattern: 'auto' as TexturePattern, p: '#6b4c3b', s: '#2b1b15', a: '#d97706'},
+  {label: 'Galaxie Nebel', prompt: 'Kosmischer Galaxie Nebel mit Sternenstaub und violetten Wolken', pattern: 'auto' as TexturePattern, p: '#2e1065', s: '#09061a', a: '#e879f9'},
+  {label: 'Buntglas Mosaik', prompt: 'Kathedralen Buntglas Mosaik mit goldenen Bleilinien', pattern: 'auto' as TexturePattern, p: '#2563eb', s: '#111827', a: '#f59e0b'},
+  {label: 'Carbon Rallye', prompt: 'Schwarzes Carbon Gewebe mit roten Rallye Rennstreifen', pattern: 'auto' as TexturePattern, p: '#1f2937', s: '#09090b', a: '#ef4444'},
+  {label: 'Moos-Steinmauer', prompt: 'Moosbewachsene mittelalterliche Steinmauer', pattern: 'auto' as TexturePattern, p: '#6c7466', s: '#3a522c', a: '#90b852'},
 ];
 
 export function TextureGeneratorTab({onOpen3DStudio}: TextureGeneratorTabProps) {
   const [sourceMode, setSourceMode] = useState<SourceMode>('procedural');
-  const [prompt, setPrompt] = useState('Moosbewachsene mittelalterliche Steinmauer');
+  const [prompt, setPrompt] = useState('Japanische Kirschblüten auf türkisem Teichwasser');
   const [style, setStyle] = useState<TextureStyle>('stylized');
   const [styleBlend, setStyleBlend] = useState(34);
-  const [pattern, setPattern] = useState<TexturePattern>('stone_brick');
+  const [pattern, setPattern] = useState<TexturePattern>('auto');
   const [resolution, setResolution] = useState<512 | 1024 | 2048>(1024);
   const [seamless, setSeamless] = useState(true);
   const [blendWidthPct, setBlendWidthPct] = useState(24);
@@ -427,7 +431,7 @@ export function TextureGeneratorTab({onOpen3DStudio}: TextureGeneratorTabProps) 
           </button>
         </div>
 
-        <div className="flex items-center gap-2 text-xs text-zinc-500">
+        <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500">
           {result && (
             <span className="font-mono tabular-nums">
               {result.width}×{result.height}px · {style.toUpperCase()} · {result.seamless ? '4-Wege Nahtlos' : 'Einzelbild'}
@@ -435,6 +439,12 @@ export function TextureGeneratorTab({onOpen3DStudio}: TextureGeneratorTabProps) 
           )}
         </div>
       </div>
+
+      {result?.promptNotes && (
+        <div className="rounded-lg border border-zinc-200 bg-zinc-50/80 px-3 py-1.5 text-[11px] text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-400">
+          <span className="font-semibold text-zinc-800 dark:text-zinc-200">Synthese-Aufbau:</span> {result.promptNotes}
+        </div>
+      )}
 
       {error && (
         <div className="flex items-center gap-2 rounded-lg border border-red-300 bg-red-50/50 px-4 py-2.5 text-xs text-red-700 dark:border-red-900 dark:bg-red-950/30 dark:text-red-300">
@@ -509,13 +519,16 @@ export function TextureGeneratorTab({onOpen3DStudio}: TextureGeneratorTabProps) 
             <>
               {/* Prompt / Material Description */}
               <div className="space-y-2 border-t border-zinc-200 pt-3 dark:border-zinc-800">
-                <label className="text-xs font-semibold">Material-Prompt &amp; Vorgaben</label>
-                <input
-                  type="text"
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-semibold">Freier Prompt &amp; Motiv-Vorgaben</label>
+                  <span className="text-[10px] text-zinc-500">Praktisch alles möglich</span>
+                </div>
+                <textarea
+                  rows={2}
                   value={prompt}
                   onChange={(e) => setPrompt(e.target.value)}
-                  placeholder="z.B. Moosbewachsene alte Steinmauer, Lava, Cyberpunk Stahl..."
-                  className="w-full rounded-md border border-zinc-300 bg-white px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-900"
+                  placeholder="Beschreibe jede beliebige Textur, Motiv oder Material (z.B. Kirschblüten auf Teichwasser, Cyberpunk Platine, goldene Honigwaben, Galaxie, Buntglas...)"
+                  className="w-full resize-none rounded-md border border-zinc-300 bg-white px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-900"
                 />
                 <div className="flex flex-wrap gap-1">
                   {PROMPT_PRESETS.map((pr) => (

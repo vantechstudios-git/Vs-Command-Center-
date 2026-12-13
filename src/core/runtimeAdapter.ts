@@ -1,6 +1,4 @@
 import type {
-  AiAnimateRigRequest,
-  AiAnimateRigResponse,
   AudioProcessOptions,
   EngineCapabilities,
   ImageConvertOptions,
@@ -13,6 +11,8 @@ import type {
   TextureGenerateResponse,
   VideoEditProjectPayload,
   VideoUpscaleOptions,
+  YoutubeJobProgress,
+  YoutubePlaylistInfo,
   YoutubeVideoInfo,
 } from '../shared/types';
 
@@ -20,6 +20,14 @@ export interface ProcessedFileResult {
   blob: Blob;
   filename: string;
   outputSizeBytes: number;
+}
+
+export interface YoutubeJobStartRequest {
+  url: string;
+  mode: 'video' | 'mp3';
+  itag?: number;
+  mux?: boolean;
+  maxHeight?: number;
 }
 
 export interface CommandCenterAdapter {
@@ -33,10 +41,18 @@ export interface CommandCenterAdapter {
   ): Promise<ProcessedFileResult>;
   convertImage(file: File, options: ImageConvertOptions): Promise<ProcessedFileResult>;
   fetchYoutubeInfo(url: string): Promise<YoutubeVideoInfo>;
-  getYoutubeDownloadUrl(url: string, mode: 'video' | 'mp3', itag?: number): string;
+  fetchYoutubePlaylist(url: string): Promise<YoutubePlaylistInfo>;
+  startYoutubeJob(req: YoutubeJobStartRequest): Promise<YoutubeJobProgress>;
+  getYoutubeJobStatus(jobId: string): Promise<YoutubeJobProgress>;
+  cancelYoutubeJob(jobId: string): Promise<void>;
+  downloadYoutubeJobFile(
+    jobId: string,
+    onProgress?: (loadedBytes: number, totalBytes: number) => void,
+    signal?: AbortSignal,
+  ): Promise<ProcessedFileResult>;
+  getYoutubeDownloadUrl(url: string, mode: 'video' | 'mp3', itag?: number, mux?: boolean): string;
   upscaleVideo(file: File, options: VideoUpscaleOptions): Promise<ProcessedFileResult>;
   renderVideoProject(files: File[], project: VideoEditProjectPayload): Promise<ProcessedFileResult>;
-  generateRigAnimationScript(req: AiAnimateRigRequest): Promise<AiAnimateRigResponse>;
   generateTexture(options: TextureGenerateOptions): Promise<TextureGenerateResponse>;
   convertImageToSeamlessTexture(
     file: File,
@@ -167,9 +183,84 @@ export class WebExpressAdapter implements CommandCenterAdapter {
     return (await res.json()) as YoutubeVideoInfo;
   }
 
-  getYoutubeDownloadUrl(url: string, mode: 'video' | 'mp3', itag?: number): string {
+  async fetchYoutubePlaylist(url: string): Promise<YoutubePlaylistInfo> {
+    const res = await fetch('/api/youtube/playlist', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({url}),
+    });
+    if (!res.ok) {
+      throw new Error(await parseErrorResponse(res, 'Playlist-Abruf fehlgeschlagen'));
+    }
+    return (await res.json()) as YoutubePlaylistInfo;
+  }
+
+  async startYoutubeJob(req: YoutubeJobStartRequest): Promise<YoutubeJobProgress> {
+    const res = await fetch('/api/youtube/jobs', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(req),
+    });
+    if (!res.ok) {
+      throw new Error(await parseErrorResponse(res, 'Download-Job konnte nicht gestartet werden'));
+    }
+    return (await res.json()) as YoutubeJobProgress;
+  }
+
+  async getYoutubeJobStatus(jobId: string): Promise<YoutubeJobProgress> {
+    const res = await fetch(`/api/youtube/jobs/${encodeURIComponent(jobId)}`);
+    if (!res.ok) {
+      throw new Error(await parseErrorResponse(res, 'Job-Status nicht verfügbar'));
+    }
+    return (await res.json()) as YoutubeJobProgress;
+  }
+
+  async cancelYoutubeJob(jobId: string): Promise<void> {
+    await fetch(`/api/youtube/jobs/${encodeURIComponent(jobId)}`, {method: 'DELETE'}).catch(() => undefined);
+  }
+
+  async downloadYoutubeJobFile(
+    jobId: string,
+    onProgress?: (loadedBytes: number, totalBytes: number) => void,
+    signal?: AbortSignal,
+  ): Promise<ProcessedFileResult> {
+    const res = await fetch(`/api/youtube/jobs/${encodeURIComponent(jobId)}/file`, {signal});
+    if (!res.ok) {
+      throw new Error(await parseErrorResponse(res, 'Dateidownload fehlgeschlagen'));
+    }
+    const total = Number(res.headers.get('Content-Length') || 0);
+    const filename = parseFilenameFromDisposition(
+      res.headers.get('Content-Disposition'),
+      'youtube_download.mp4',
+    );
+
+    if (!res.body) {
+      const blob = await res.blob();
+      onProgress?.(blob.size, total || blob.size);
+      return {blob, filename, outputSizeBytes: blob.size};
+    }
+
+    const reader = res.body.getReader();
+    const chunks: BlobPart[] = [];
+    let loaded = 0;
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        loaded += value.byteLength;
+        onProgress?.(loaded, total || loaded);
+      }
+    }
+    const mime = res.headers.get('Content-Type') || 'application/octet-stream';
+    const blob = new Blob(chunks, {type: mime});
+    return {blob, filename, outputSizeBytes: blob.size};
+  }
+
+  getYoutubeDownloadUrl(url: string, mode: 'video' | 'mp3', itag?: number, mux?: boolean): string {
     const params = new URLSearchParams({url, mode});
     if (itag !== undefined) params.set('itag', String(itag));
+    if (mux) params.set('mux', '1');
     return `/api/youtube/download?${params.toString()}`;
   }
 
@@ -216,18 +307,6 @@ export class WebExpressAdapter implements CommandCenterAdapter {
     );
     const headerSize = Number(res.headers.get('X-Output-Size') || blob.size);
     return {blob, filename, outputSizeBytes: headerSize};
-  }
-
-  async generateRigAnimationScript(req: AiAnimateRigRequest): Promise<AiAnimateRigResponse> {
-    const res = await fetch('/api/3d/animate-script', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(req),
-    });
-    if (!res.ok) {
-      throw new Error(await parseErrorResponse(res, 'KI-Animationsscript konnte nicht erzeugt werden'));
-    }
-    return (await res.json()) as AiAnimateRigResponse;
   }
 
   async generateTexture(options: TextureGenerateOptions): Promise<TextureGenerateResponse> {

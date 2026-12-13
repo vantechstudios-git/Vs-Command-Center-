@@ -9,16 +9,15 @@
     "start": "node server.ts",
     "build": "vite build",
     "preview": "vite preview",
-    "clean": "rm -rf dist dist-electron release server.js",
+    "clean": "node -e \"for(const p of ['dist','dist-electron','release','server.js']) require('fs').rmSync(p,{recursive:true,force:true})\"",
     "lint": "tsc --noEmit",
-    "electron:build-main": "esbuild electron/main.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/main.cjs && esbuild electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/preload.cjs && esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-electron/server.mjs",
+    "electron:build-main": "node electron/build-main.mjs",
     "electron:dev": "node electron/dev.mjs",
     "electron:pack": "npm run build && npm run electron:build-main && electron-builder --dir",
     "electron:dist": "npm run build && npm run electron:build-main && electron-builder"
   },
   "dependencies": {
     "@distube/ytdl-core": "^5.2.3",
-    "@google/genai": "^3.9.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/multer": "^2.3.0",
     "@types/three": "^0.187.0",
@@ -36,14 +35,14 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
-    "esbuild": "^0.25.0",
+    "esbuild": "^0.28.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "typescript": "^7.0.2"
   }
 }
