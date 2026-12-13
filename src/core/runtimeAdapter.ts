@@ -7,6 +7,10 @@ import type {
   MediaConvertOptions,
   MediaProbeInfo,
   RuntimeTarget,
+  TextureExportFormat,
+  TextureFromImageOptions,
+  TextureGenerateOptions,
+  TextureGenerateResponse,
   VideoEditProjectPayload,
   VideoUpscaleOptions,
   YoutubeVideoInfo,
@@ -33,6 +37,17 @@ export interface CommandCenterAdapter {
   upscaleVideo(file: File, options: VideoUpscaleOptions): Promise<ProcessedFileResult>;
   renderVideoProject(files: File[], project: VideoEditProjectPayload): Promise<ProcessedFileResult>;
   generateRigAnimationScript(req: AiAnimateRigRequest): Promise<AiAnimateRigResponse>;
+  generateTexture(options: TextureGenerateOptions): Promise<TextureGenerateResponse>;
+  convertImageToSeamlessTexture(
+    file: File,
+    options: TextureFromImageOptions,
+  ): Promise<TextureGenerateResponse>;
+  exportTextureFile(
+    dataUrl: string,
+    format: TextureExportFormat,
+    webpQuality: number,
+    filename: string,
+  ): Promise<ProcessedFileResult>;
 }
 
 function parseFilenameFromDisposition(header: string | null, fallback: string): string {
@@ -213,6 +228,62 @@ export class WebExpressAdapter implements CommandCenterAdapter {
       throw new Error(await parseErrorResponse(res, 'KI-Animationsscript konnte nicht erzeugt werden'));
     }
     return (await res.json()) as AiAnimateRigResponse;
+  }
+
+  async generateTexture(options: TextureGenerateOptions): Promise<TextureGenerateResponse> {
+    const res = await fetch('/api/texture/generate', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(options),
+    });
+    if (!res.ok) {
+      throw new Error(await parseErrorResponse(res, 'Textur-Synthese fehlgeschlagen'));
+    }
+    return (await res.json()) as TextureGenerateResponse;
+  }
+
+  async convertImageToSeamlessTexture(
+    file: File,
+    options: TextureFromImageOptions,
+  ): Promise<TextureGenerateResponse> {
+    const form = new FormData();
+    form.append('file', file);
+    form.append('style', options.style);
+    form.append('styleBlend', String(options.styleBlend));
+    form.append('resolution', String(options.resolution));
+    form.append('seamless', String(options.seamless));
+    form.append('blendWidthPct', String(options.blendWidthPct));
+    form.append('exportFormat', options.exportFormat);
+    form.append('webpQuality', String(options.webpQuality));
+
+    const res = await fetch('/api/texture/from-image', {method: 'POST', body: form});
+    if (!res.ok) {
+      throw new Error(await parseErrorResponse(res, 'Bild-zu-Textur Verarbeitung fehlgeschlagen'));
+    }
+    return (await res.json()) as TextureGenerateResponse;
+  }
+
+  async exportTextureFile(
+    dataUrl: string,
+    format: TextureExportFormat,
+    webpQuality: number,
+    filename: string,
+  ): Promise<ProcessedFileResult> {
+    const res = await fetch('/api/texture/export', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({dataUrl, format, webpQuality, filename}),
+    });
+    if (!res.ok) {
+      throw new Error(await parseErrorResponse(res, 'Textur-Export fehlgeschlagen'));
+    }
+    const blob = await res.blob();
+    const outName = parseFilenameFromDisposition(
+      res.headers.get('Content-Disposition'),
+      `texture.${format}`,
+    );
+    const headerSize = Number(res.headers.get('X-Output-Size') || blob.size);
+    return {blob, filename: outName, outputSizeBytes: headerSize};
   }
 }
 

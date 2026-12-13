@@ -5,7 +5,8 @@ export type ToolTabId =
   | 'image-converter'
   | 'youtube-downloader'
   | 'video-upscaler'
-  | '3d-studio';
+  | '3d-studio'
+  | 'texture-generator';
 
 export type RuntimeTarget = 'web-express' | 'tauri-rust' | 'electron-ipc';
 
@@ -245,7 +246,7 @@ export interface VideoEditProjectPayload {
 
 export type StudioShaderMode = 'pbr' | 'cel' | 'rim' | 'clay' | 'xray' | 'wireframe';
 
-export type ScriptEasing = 'linear' | 'easeIn' | 'easeOut' | 'easeInOut' | 'bounce';
+export type ScriptEasing = 'linear' | 'easeIn' | 'easeOut' | 'easeInOut' | 'bounce' | 'smooth';
 
 export type ParticlePreset = 'sparks' | 'smoke' | 'aura' | 'ember' | 'snow';
 
@@ -285,12 +286,85 @@ export interface ScriptParticleCue {
   lifetime?: number;
 }
 
+export type TempObjectShape = 'sphere' | 'box' | 'cylinder' | 'cone' | 'torus' | 'icosahedron';
+
+export type SwarmShape = 'sphere' | 'bullet' | 'box' | 'cone' | 'icosahedron';
+export type SwarmHitBehavior = 'none' | 'ricochet' | 'shatter' | 'both';
+export type SwarmCollideTarget = 'none' | 'ground' | 'A' | 'B' | 'AB';
+export type SwarmPattern = 'stream' | 'burst' | 'rain' | 'ring';
+
+export interface ScriptActorPlacement {
+  pos: [number, number, number];
+  rotYDeg?: number;
+  face?: 'A' | 'B';
+}
+
+export interface ScriptSceneLayout {
+  dist?: number; // base distance between Model A and Model B in meters
+  actorA?: ScriptActorPlacement;
+  actorB?: ScriptActorPlacement;
+}
+
+export interface ScriptTempObjectCue {
+  id: string;
+  shape: TempObjectShape;
+  tStart: number;
+  tEnd: number;
+  anchor: string; // 'world' or 'A.rechte_hand', 'B.brustkorb', etc.
+  offset?: [number, number, number];
+  radius: number;
+  scaleStart?: [number, number, number];
+  scaleEnd?: [number, number, number];
+  opacityStart?: number;
+  opacityEnd?: number;
+  color: string;
+  colorEnd?: string;
+  emissiveIntensity?: number;
+  velocity?: [number, number, number];
+  gravity?: number;
+  rotDeg?: [number, number, number];
+  spinDegPerSec?: [number, number, number];
+  wireframe?: boolean;
+  additive?: boolean;
+  count?: number;
+  speed?: number;
+  spreadDeg?: number;
+}
+
+export interface ScriptSwarmCue {
+  id: string;
+  shape: SwarmShape;
+  tStart: number;
+  tEnd: number;
+  from: string; // 'world', 'A.rechte_hand', '@x,y,z'
+  fromOffset?: [number, number, number];
+  to: string; // 'A', 'B', 'A.brustkorb', 'outward', '@x,y,z'
+  toOffset?: [number, number, number];
+  pattern: SwarmPattern;
+  count: number;
+  speed: number;
+  radius: number;
+  spreadDeg: number;
+  gravity: number;
+  hit: SwarmHitBehavior;
+  collide: SwarmCollideTarget;
+  color: string;
+  emissiveIntensity?: number;
+  lifetime: number;
+  shardsPerHit: number;
+  restitution: number;
+}
+
 export interface RigAnimationScript {
   name: string;
   durationSec: number;
   loop: boolean;
+  smoothing?: number; // 0..1 keyframe sequence spline smoothing (default 0.85)
+  layout?: ScriptSceneLayout;
   tracks: ScriptBoneTrack[];
   particles: ScriptParticleCue[];
+  objects?: ScriptTempObjectCue[];
+  swarms?: ScriptSwarmCue[];
 }
 
 export interface ParticleEmitterConfig {
@@ -325,5 +399,155 @@ export interface AiAnimateRigRequest {
 export interface AiAnimateRigResponse {
   script: RigAnimationScript;
   notes: string;
+}
+
+// --- 3D Studio Material Support ---
+
+export type StudioTextureMapType = 'albedo' | 'bump' | 'roughness' | 'emissive';
+
+export interface StudioMaterialSlotInfo {
+  key: string; // '__all__' or material uuid / index key
+  name: string;
+  meshCount: number;
+  color: string;
+  roughness: number;
+  metalness: number;
+  emissive: string;
+  emissiveIntensity: number;
+  opacity: number;
+  doubleSided: boolean;
+  repeatU: number;
+  repeatV: number;
+  offsetU: number;
+  offsetV: number;
+  hasAlbedoMap: boolean;
+  hasBumpMap: boolean;
+  hasRoughnessMap: boolean;
+  hasEmissiveMap: boolean;
+}
+
+export interface StudioMaterialPatch {
+  color?: string;
+  roughness?: number;
+  metalness?: number;
+  emissive?: string;
+  emissiveIntensity?: number;
+  opacity?: number;
+  doubleSided?: boolean;
+  repeatU?: number;
+  repeatV?: number;
+  offsetU?: number;
+  offsetV?: number;
+  albedoDataUrl?: string | null;
+  bumpDataUrl?: string | null;
+  roughnessDataUrl?: string | null;
+  emissiveDataUrl?: string | null;
+}
+
+// --- Texture Generator & Lager ---
+
+export type TextureStyle = 'realistic' | 'stylized' | 'cartoon' | 'anime';
+
+export type TexturePattern =
+  | 'stone_brick'
+  | 'wood_planks'
+  | 'metal_scifi'
+  | 'fabric_weave'
+  | 'organic_scales'
+  | 'terrain_rock'
+  | 'energy_marble'
+  | 'abstract_noise';
+
+export type TextureExportFormat = 'png' | 'webp';
+
+export interface TextureGenerateOptions {
+  prompt: string;
+  style: TextureStyle;
+  styleBlend: number; // 0..100
+  pattern: TexturePattern;
+  resolution: 512 | 1024 | 2048;
+  seamless: boolean;
+  seed: number;
+  scale: number;
+  detail: number;
+  primaryColor?: string;
+  secondaryColor?: string;
+  accentColor?: string;
+  exportFormat: TextureExportFormat;
+  webpQuality: number;
+}
+
+export interface TextureFromImageOptions {
+  style: TextureStyle;
+  styleBlend: number;
+  resolution: 512 | 1024 | 2048;
+  seamless: boolean;
+  blendWidthPct: number;
+  exportFormat: TextureExportFormat;
+  webpQuality: number;
+}
+
+export interface TextureGenerateResponse {
+  albedoDataUrl: string;
+  bumpDataUrl: string;
+  roughnessDataUrl: string;
+  width: number;
+  height: number;
+  format: TextureExportFormat;
+  seamless: boolean;
+  style: TextureStyle;
+  resolvedColors: {
+    primary: string;
+    secondary: string;
+    accent: string;
+  };
+}
+
+export interface TextureLagerEntry {
+  id: string;
+  name: string;
+  prompt: string;
+  style: TextureStyle;
+  pattern: TexturePattern | 'custom-image';
+  seamless: boolean;
+  resolution: number;
+  format: TextureExportFormat;
+  albedoDataUrl: string;
+  bumpDataUrl?: string;
+  roughnessDataUrl?: string;
+  createdAt: number;
+}
+
+// --- Electron Desktop Bridge (Frameless Window + Native Lager) ---
+
+export interface ElectronAppInfo {
+  version: string;
+  platform: string;
+  arch: string;
+  isPackaged: boolean;
+  lagerDir: string;
+  serverPort: number;
+}
+
+export interface ElectronBridgeAPI {
+  readonly isElectron: boolean;
+  readonly platform: string;
+  windowControls: {
+    minimize: () => Promise<void>;
+    toggleMaximize: () => Promise<boolean>;
+    close: () => Promise<void>;
+    isMaximized: () => Promise<boolean>;
+    onMaximizedChange: (cb: (maximized: boolean) => void) => () => void;
+  };
+  app: {
+    getInfo: () => Promise<ElectronAppInfo>;
+    openExternal: (url: string) => Promise<void>;
+  };
+  lager: {
+    list: () => Promise<TextureLagerEntry[]>;
+    save: (entry: TextureLagerEntry) => Promise<void>;
+    remove: (id: string) => Promise<void>;
+    openFolder: () => Promise<void>;
+  };
 }
 

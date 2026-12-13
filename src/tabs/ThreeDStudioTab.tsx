@@ -28,6 +28,9 @@ import {
   Users,
   Sparkles,
   Swords,
+  ShieldAlert,
+  FlameKindling,
+  Palette,
   X,
 } from 'lucide-react';
 import {commandAdapter} from '../core/runtimeAdapter';
@@ -37,15 +40,22 @@ import type {
   RigAnimationScript,
   RigBoneMapping,
   ScriptParticleCue,
+  StudioMaterialPatch,
+  StudioMaterialSlotInfo,
   StudioShaderMode,
+  TextureLagerEntry,
 } from '../shared/types';
 import {
+  applyMaterialPatchToModel,
+  applyScriptSceneLayoutAtTime,
   applyStudioShader,
   createHumanoidTestRig,
   evaluateDuoRigScriptAtTime,
+  extractModelMaterials,
   getRelativeNodeTransform,
   IDLE_BREATHE_SCRIPT,
   load3DModelFromFile,
+  resetModelMaterials,
   resetRigToRestPose,
   resolveRigNodeByTarget,
   StudioParticleSystem,
@@ -54,16 +64,24 @@ import {
   WAVE_GREET_SCRIPT,
   type LoadedStudioModel,
 } from '../utils/studioRigEngine';
+import {StudioDynamicObjectEngine} from '../utils/studioDynamicEngine';
 import {
   ANIME_20S_FIGHT_SCRIPT,
   ANIME_CLASH_DUO_SCRIPT,
+  BULLET_HAIL_SCRIPT,
   buildWebGeminiContextBlock,
   parseAnyAnimationScript,
   serializeToVSCacode,
+  SPHERE_EXPLOSION_SCRIPT,
 } from '../utils/vscacode';
+import {
+  consumeQueued3DTextureTransfer,
+  listLagerTextures,
+  subscribe3DTextureTransfer,
+} from '../utils/textureLager';
 import {triggerBlobDownload} from '../utils/formatters';
 
-type StudioTab = 'rig' | 'ai-script' | 'manual' | 'particles';
+type StudioTab = 'rig' | 'ai-script' | 'manual' | 'particles' | 'materials';
 type GizmoMode = 'off' | 'rotate' | 'translate';
 
 const SHADER_OPTIONS: Array<{id: StudioShaderMode; label: string}> = [
@@ -84,10 +102,10 @@ const PARTICLE_PRESETS: Array<{id: ParticlePreset; label: string; defaultColor: 
 ];
 
 const AI_PROMPT_EXAMPLES = [
+  'Kugelhagel auf Modell A der komplett regungslos stehen bleibt während alles abprallt und zerschellt',
+  'Enge Nahkampf-Kombo (DIST 1.1m) mit gewaltiger Sphären-Explosion und Druckwellen-Ring',
   'Stolzer Siegessprung mit ausgebreiteten Armen und weißen Funken an beiden Händen',
-  'Müdes, langsames Gehen mit hängenden Schultern und gesenktem Kopf',
   'Dynamische Kampf-Bereitschaft mit erhobener Deckung und Rauch unter den Füßen',
-  'Herzliches Winken mit der rechten Hand und leichtem Hüftschwung',
 ];
 
 const _scratchPos = new THREE.Vector3();
@@ -117,6 +135,10 @@ export function ThreeDStudioTab() {
   const [playing, setPlaying] = useState(true);
   const [playhead, setPlayhead] = useState(0);
   const [speed, setSpeed] = useState(1);
+  const [sequenceSmoothing, setSequenceSmoothing] = useState(0.85);
+  const [defaultDuoDist, setDefaultDuoDist] = useState(1.35);
+  const [liveActorDist, setLiveActorDist] = useState(0);
+  const [liveDynamicCount, setLiveDynamicCount] = useState(0);
 
   // Manual pose readout for selected bone
   const [poseRot, setPoseRot] = useState<[number, number, number]>([0, 0, 0]);
@@ -132,9 +154,14 @@ export function ThreeDStudioTab() {
   const [contextModalOpen, setContextModalOpen] = useState(false);
   const [contextBlockText, setContextBlockText] = useState('');
 
-  // Model loading state
+  // Model loading & material state
   const [modelLoading, setModelLoading] = useState(false);
   const [modelError, setModelError] = useState<string | null>(null);
+  const [materialSlotsA, setMaterialSlotsA] = useState<StudioMaterialSlotInfo[]>([]);
+  const [materialSlotsB, setMaterialSlotsB] = useState<StudioMaterialSlotInfo[]>([]);
+  const [selectedMatSlotKey, setSelectedMatSlotKey] = useState<string>('__all__');
+  const [lagerTextures, setLagerTextures] = useState<TextureLagerEntry[]>([]);
+  const [materialNotice, setMaterialNotice] = useState<string | null>(null);
 
   // Particle emitters state
   const [emitters, setEmitters] = useState<ParticleEmitterConfig[]>([
@@ -176,7 +203,13 @@ export function ThreeDStudioTab() {
   const orbitRef = useRef<OrbitControls | null>(null);
   const transformRef = useRef<TransformControls | null>(null);
   const particleSysRef = useRef<StudioParticleSystem | null>(null);
+  const dynamicEngineRef = useRef<StudioDynamicObjectEngine | null>(null);
   const selectionRingRef = useRef<THREE.Mesh | null>(null);
+  const defaultDuoDistRef = useRef(defaultDuoDist);
+  const sequenceSmoothingRef = useRef(sequenceSmoothing);
+  const poseSnapshotRef = useRef<Map<THREE.Object3D, {pos: THREE.Vector3; quat: THREE.Quaternion}>>(new Map());
+  const crossfadeElapsedRef = useRef<number>(0);
+  const crossfadeDurationRef = useRef<number>(0);
   const lastCueTimeRef = useRef<number>(-1);
   const manualOverrideRef = useRef<boolean>(false);
 
@@ -187,6 +220,8 @@ export function ThreeDStudioTab() {
   activeScriptRef.current = activeScript;
   playingRef.current = playing;
   speedRef.current = speed;
+  defaultDuoDistRef.current = defaultDuoDist;
+  sequenceSmoothingRef.current = sequenceSmoothing;
   emittersRef.current = emitters;
   selectedRawNameRef.current = selectedRawName;
   shaderModeRef.current = shaderMode;
@@ -206,24 +241,43 @@ export function ThreeDStudioTab() {
     [],
   );
 
+  const capturePoseCrossfade = useCallback((durationSec = 0.22) => {
+    const sm = sequenceSmoothingRef.current;
+    if (sm <= 0.02 || !modelRef.current) {
+      crossfadeDurationRef.current = 0;
+      return;
+    }
+    const map = poseSnapshotRef.current;
+    map.clear();
+    const recordNodes = (nodes: LoadedStudioModel['nodes']) => {
+      for (const n of nodes) {
+        map.set(n.object, {
+          pos: n.object.position.clone(),
+          quat: n.object.quaternion.clone(),
+        });
+      }
+    };
+    recordNodes(modelRef.current.nodes);
+    if (modelBRef.current) recordNodes(modelBRef.current.nodes);
+    crossfadeElapsedRef.current = 0;
+    crossfadeDurationRef.current = durationSec * sm;
+  }, []);
+
   const syncSceneLayout = useCallback(() => {
     const modA = modelRef.current;
     const modB = modelBRef.current;
-    if (modA) {
-      if (modB) {
-        modA.root.position.set(-1.1, 0, 0);
-        modA.root.rotation.set(0, Math.PI / 2, 0);
-      } else {
-        modA.root.position.set(0, 0, 0);
-        modA.root.rotation.set(0, 0, 0);
-      }
-      modA.root.updateMatrixWorld(true);
-    }
-    if (modB) {
-      modB.root.position.set(1.1, 0, 0);
-      modB.root.rotation.set(0, -Math.PI / 2, 0);
-      modB.root.updateMatrixWorld(true);
-    }
+    if (!modA) return;
+    const dist = applyScriptSceneLayoutAtTime(
+      activeScriptRef.current,
+      playheadRef.current,
+      modA.root,
+      modB ? modB.root : null,
+      defaultDuoDistRef.current,
+      sequenceSmoothingRef.current,
+    );
+    modA.root.updateMatrixWorld(true);
+    if (modB) modB.root.updateMatrixWorld(true);
+    setLiveActorDist(dist);
   }, []);
 
   const syncPoseReadout = useCallback(() => {
@@ -262,6 +316,7 @@ export function ThreeDStudioTab() {
       setHasModelB(true);
       setModelBLabel(loadedB.label);
       setMappingsB(loadedB.mappings);
+      setMaterialSlotsB(extractModelMaterials(loadedB.root));
       syncSceneLayout();
     },
     [syncSceneLayout],
@@ -324,6 +379,8 @@ export function ThreeDStudioTab() {
 
       setModelLabel(loaded.label);
       setMappings(loaded.mappings);
+      setMaterialSlotsA(extractModelMaterials(loaded.root));
+      setSelectedMatSlotKey('__all__');
       setActiveSlot('A');
       activeSlotRef.current = 'A';
       const firstBone = loaded.mappings[0]?.rawName || '';
@@ -494,10 +551,14 @@ export function ThreeDStudioTab() {
       syncPoseReadout();
     });
 
-    // Particle system
+    // Particle system & Dynamic Object/Swarm Engine
     const particleSys = new StudioParticleSystem();
     scene.add(particleSys.points);
     particleSysRef.current = particleSys;
+
+    const dynamicEngine = new StudioDynamicObjectEngine();
+    scene.add(dynamicEngine.group);
+    dynamicEngineRef.current = dynamicEngine;
 
     // Mount default procedural Humanoid Test Character
     const testRig = createHumanoidTestRig();
@@ -638,13 +699,56 @@ export function ThreeDStudioTab() {
         playheadRef.current = nextT;
         manualOverrideRef.current = false;
 
-        evaluateDuoRigScriptAtTime(
+        const dist = evaluateDuoRigScriptAtTime(
           script,
           nextT,
           mod.nodes,
           mappingsRef.current,
           modB ? modB.nodes : null,
           modB ? mappingsBRef.current : null,
+          {
+            rootA: mod.root,
+            rootB: modB ? modB.root : null,
+            defaultDuoDist: defaultDuoDistRef.current,
+            smoothing: sequenceSmoothingRef.current,
+          },
+        );
+
+        // Smooth crossfade blend when transitioning between presets/scripts
+        if (crossfadeDurationRef.current > 0 && crossfadeElapsedRef.current < crossfadeDurationRef.current) {
+          crossfadeElapsedRef.current = Math.min(
+            crossfadeDurationRef.current,
+            crossfadeElapsedRef.current + dt * speedRef.current,
+          );
+          const rawU = crossfadeElapsedRef.current / Math.max(0.001, crossfadeDurationRef.current);
+          const blend = rawU * rawU * (3 - 2 * rawU);
+          poseSnapshotRef.current.forEach((snap, obj) => {
+            obj.position.lerpVectors(snap.pos, obj.position, blend);
+            obj.quaternion.copy(snap.quat).slerp(obj.quaternion, blend);
+          });
+          mod.root.updateMatrixWorld(true);
+          if (modB) modB.root.updateMatrixWorld(true);
+          if (crossfadeElapsedRef.current >= crossfadeDurationRef.current) {
+            crossfadeDurationRef.current = 0;
+            poseSnapshotRef.current.clear();
+          }
+        }
+
+        const evalScript =
+          script.smoothing === sequenceSmoothingRef.current
+            ? script
+            : {...script, smoothing: sequenceSmoothingRef.current};
+
+        dynamicEngine.update(
+          evalScript,
+          nextT,
+          dt * speedRef.current,
+          wrapped,
+          mod.nodes,
+          mappingsRef.current,
+          modB ? modB.nodes : null,
+          modB ? mappingsBRef.current : [],
+          particleSys,
         );
 
         // Fire script particle cues when playhead crosses cue.t
@@ -680,6 +784,9 @@ export function ThreeDStudioTab() {
         if (uiSyncAccum >= 0.05) {
           uiSyncAccum = 0;
           setPlayhead(nextT);
+          setLiveActorDist(dist);
+          const counts = dynamicEngine.getActiveCounts();
+          setLiveDynamicCount(counts.tempObjects + counts.projectiles + counts.shards);
           syncPoseReadout();
         }
       }
@@ -728,6 +835,7 @@ export function ThreeDStudioTab() {
       transform.dispose();
       orbit.dispose();
       particleSys.dispose();
+      dynamicEngine.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
@@ -784,6 +892,78 @@ export function ThreeDStudioTab() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const refreshMaterialSlots = useCallback((slot: 'A' | 'B') => {
+    const targetMod = slot === 'B' ? modelBRef.current : modelRef.current;
+    if (!targetMod) return;
+    const extracted = extractModelMaterials(targetMod.root);
+    if (slot === 'B') setMaterialSlotsB(extracted);
+    else setMaterialSlotsA(extracted);
+  }, []);
+
+  const handleApplyMaterialPatch = useCallback(
+    async (patch: StudioMaterialPatch, overrideModelSlot?: 'A' | 'B', overrideMatKey?: string) => {
+      const targetSlot = overrideModelSlot ?? activeSlotRef.current;
+      let targetMod = targetSlot === 'B' ? modelBRef.current : modelRef.current;
+      if (targetSlot === 'B' && !targetMod) {
+        const rival = createHumanoidTestRig('B');
+        mountModelB(rival);
+        targetMod = rival;
+      }
+      if (!targetMod) return;
+      const matKey = overrideMatKey ?? selectedMatSlotKey;
+      await applyMaterialPatchToModel(targetMod.root, matKey, patch, shaderModeRef.current);
+      refreshMaterialSlots(targetSlot);
+    },
+    [mountModelB, refreshMaterialSlots, selectedMatSlotKey],
+  );
+
+  // Sync Texture Lager list & subscribe to Texture Generator -> 3D Studio transfers
+  useEffect(() => {
+    const loadLager = () => {
+      listLagerTextures().then(setLagerTextures).catch(() => setLagerTextures([]));
+    };
+    loadLager();
+    window.addEventListener('vs-lager-updated', loadLager);
+
+    const applyTransfer = async (transfer: {
+      targetModel: 'A' | 'B';
+      name: string;
+      albedoDataUrl: string;
+      bumpDataUrl?: string;
+      roughnessDataUrl?: string;
+    }) => {
+      await handleApplyMaterialPatch(
+        {
+          color: '#ffffff',
+          albedoDataUrl: transfer.albedoDataUrl,
+          ...(transfer.bumpDataUrl ? {bumpDataUrl: transfer.bumpDataUrl} : {}),
+          ...(transfer.roughnessDataUrl ? {roughnessDataUrl: transfer.roughnessDataUrl} : {}),
+        },
+        transfer.targetModel,
+        '__all__',
+      );
+      setActiveSlot(transfer.targetModel);
+      activeSlotRef.current = transfer.targetModel;
+      setSelectedMatSlotKey('__all__');
+      setStudioTab('materials');
+      setMaterialNotice(`Textur „${transfer.name}“ auf Modell ${transfer.targetModel} angewendet.`);
+    };
+
+    const queued = consumeQueued3DTextureTransfer();
+    if (queued) {
+      void applyTransfer(queued);
+    }
+
+    const unsub = subscribe3DTextureTransfer((t) => {
+      void applyTransfer(t);
+    });
+
+    return () => {
+      window.removeEventListener('vs-lager-updated', loadLager);
+      unsub();
+    };
+  }, [handleApplyMaterialPatch]);
+
   const handleModelUpload = async (file: File, targetSlot: 'A' | 'B' = activeSlot) => {
     setModelLoading(true);
     setModelError(null);
@@ -801,8 +981,12 @@ export function ThreeDStudioTab() {
   const ensureModelBIfNeeded = useCallback(
     (script: RigAnimationScript) => {
       const needsB =
-        script.tracks.some((tr) => /^B\./i.test(tr.target.trim())) ||
-        script.particles.some((p) => /^B\./i.test(p.target.trim()));
+        Boolean(script.layout?.actorB) ||
+        script.layout?.dist !== undefined ||
+        script.tracks.some((tr) => /^B\.|^dist$/i.test(tr.target.trim())) ||
+        script.particles.some((p) => /^B\./i.test(p.target.trim())) ||
+        (script.objects || []).some((o) => /^B\./i.test(o.anchor.trim())) ||
+        (script.swarms || []).some((s) => /^B(\.|$)/i.test(s.from.trim()) || /^B(\.|$)/i.test(s.to.trim()));
       if (needsB && !modelBRef.current) {
         mountModelB(createHumanoidTestRig('B'));
         if (cameraRef.current && orbitRef.current) {
@@ -815,41 +999,88 @@ export function ThreeDStudioTab() {
     [mountModelB],
   );
 
-  const scrubTo = (t: number) => {
+  const scrubTo = (t: number, smoothingVal = sequenceSmoothingRef.current) => {
     setPlaying(false);
     playingRef.current = false;
+    crossfadeDurationRef.current = 0;
     const clamped = Math.max(0, Math.min(activeScript.durationSec, t));
     playheadRef.current = clamped;
     setPlayhead(clamped);
     if (modelRef.current) {
-      evaluateDuoRigScriptAtTime(
+      const dist = evaluateDuoRigScriptAtTime(
         activeScript,
         clamped,
         modelRef.current.nodes,
         mappings,
         modelBRef.current ? modelBRef.current.nodes : null,
         modelBRef.current ? mappingsB : null,
+        {
+          rootA: modelRef.current.root,
+          rootB: modelBRef.current ? modelBRef.current.root : null,
+          defaultDuoDist: defaultDuoDistRef.current,
+          smoothing: smoothingVal,
+        },
       );
+      setLiveActorDist(dist);
+      if (dynamicEngineRef.current) {
+        dynamicEngineRef.current.syncToTime(
+          {...activeScript, smoothing: smoothingVal},
+          clamped,
+          modelRef.current.nodes,
+          mappings,
+          modelBRef.current ? modelBRef.current.nodes : null,
+          modelBRef.current ? mappingsB : [],
+        );
+        const counts = dynamicEngineRef.current.getActiveCounts();
+        setLiveDynamicCount(counts.tempObjects + counts.projectiles + counts.shards);
+      }
       syncPoseReadout();
     }
   };
 
   const loadPresetScript = (preset: RigAnimationScript) => {
+    capturePoseCrossfade(0.24);
     ensureModelBIfNeeded(preset);
+    if (preset.layout?.dist) {
+      setDefaultDuoDist(preset.layout.dist);
+      defaultDuoDistRef.current = preset.layout.dist;
+    }
+    const nextSm = preset.smoothing ?? sequenceSmoothingRef.current;
+    if (preset.smoothing !== undefined) {
+      setSequenceSmoothing(preset.smoothing);
+      sequenceSmoothingRef.current = preset.smoothing;
+    }
     setActiveScript(preset);
     setScriptText(formatScriptText(preset));
     setScriptError(null);
     playheadRef.current = 0;
     setPlayhead(0);
     setPlaying(true);
-    if (modelRef.current) {
-      evaluateDuoRigScriptAtTime(
+    dynamicEngineRef.current?.clearSimulation();
+    particleSysRef.current?.clear();
+    if (modelRef.current && crossfadeDurationRef.current <= 0) {
+      const dist = evaluateDuoRigScriptAtTime(
         preset,
         0,
         modelRef.current.nodes,
         mappings,
         modelBRef.current ? modelBRef.current.nodes : null,
         modelBRef.current ? mappingsB : null,
+        {
+          rootA: modelRef.current.root,
+          rootB: modelBRef.current ? modelBRef.current.root : null,
+          defaultDuoDist: preset.layout?.dist ?? defaultDuoDistRef.current,
+          smoothing: nextSm,
+        },
+      );
+      setLiveActorDist(dist);
+      dynamicEngineRef.current?.syncToTime(
+        {...preset, smoothing: nextSm},
+        0,
+        modelRef.current.nodes,
+        mappings,
+        modelBRef.current ? modelBRef.current.nodes : null,
+        modelBRef.current ? mappingsB : [],
       );
     }
   };
@@ -907,7 +1138,7 @@ export function ThreeDStudioTab() {
       if (trackIdx === -1) {
         nextTracks.push({
           target: targetName,
-          easing: 'easeInOut',
+          easing: 'smooth',
           keyframes: [newKf],
         });
       } else {
@@ -941,7 +1172,17 @@ export function ThreeDStudioTab() {
   const applyScriptFromEditor = () => {
     try {
       const {script: normalized, format} = parseAnyAnimationScript(scriptText);
+      capturePoseCrossfade(0.22);
       ensureModelBIfNeeded(normalized);
+      if (normalized.layout?.dist) {
+        setDefaultDuoDist(normalized.layout.dist);
+        defaultDuoDistRef.current = normalized.layout.dist;
+      }
+      const nextSm = normalized.smoothing ?? sequenceSmoothingRef.current;
+      if (normalized.smoothing !== undefined) {
+        setSequenceSmoothing(normalized.smoothing);
+        sequenceSmoothingRef.current = normalized.smoothing;
+      }
       setActiveScript(normalized);
       setScriptFormat(format);
       setScriptText(formatScriptText(normalized, format));
@@ -949,14 +1190,31 @@ export function ThreeDStudioTab() {
       playheadRef.current = 0;
       setPlayhead(0);
       setPlaying(true);
-      if (modelRef.current) {
-        evaluateDuoRigScriptAtTime(
+      dynamicEngineRef.current?.clearSimulation();
+      particleSysRef.current?.clear();
+      if (modelRef.current && crossfadeDurationRef.current <= 0) {
+        const dist = evaluateDuoRigScriptAtTime(
           normalized,
           0,
           modelRef.current.nodes,
           mappings,
           modelBRef.current ? modelBRef.current.nodes : null,
           modelBRef.current ? mappingsB : null,
+          {
+            rootA: modelRef.current.root,
+            rootB: modelBRef.current ? modelBRef.current.root : null,
+            defaultDuoDist: normalized.layout?.dist ?? defaultDuoDistRef.current,
+            smoothing: nextSm,
+          },
+        );
+        setLiveActorDist(dist);
+        dynamicEngineRef.current?.syncToTime(
+          {...normalized, smoothing: nextSm},
+          0,
+          modelRef.current.nodes,
+          mappings,
+          modelBRef.current ? modelBRef.current.nodes : null,
+          modelBRef.current ? mappingsB : [],
         );
       }
     } catch (err) {
@@ -998,7 +1256,16 @@ export function ThreeDStudioTab() {
         modelLabel: hasModelB ? `${modelLabel} vs ${modelBLabel}` : modelLabel,
         rigMappings: combinedMappings,
       });
+      capturePoseCrossfade(0.24);
       ensureModelBIfNeeded(res.script);
+      if (res.script.layout?.dist) {
+        setDefaultDuoDist(res.script.layout.dist);
+        defaultDuoDistRef.current = res.script.layout.dist;
+      }
+      if (res.script.smoothing !== undefined) {
+        setSequenceSmoothing(res.script.smoothing);
+        sequenceSmoothingRef.current = res.script.smoothing;
+      }
       setActiveScript(res.script);
       setScriptText(formatScriptText(res.script));
       setScriptError(null);
@@ -1006,6 +1273,8 @@ export function ThreeDStudioTab() {
       playheadRef.current = 0;
       setPlayhead(0);
       setPlaying(true);
+      dynamicEngineRef.current?.clearSimulation();
+      particleSysRef.current?.clear();
     } catch (err) {
       setAiFeedback({
         ok: false,
@@ -1080,17 +1349,20 @@ export function ThreeDStudioTab() {
     );
   }, [activeMappings, rigSearch]);
 
-  const selectedTrackKeyframes = useMemo(() => {
-    if (!selectedMapping) return [];
+  const selectedBoneTrack = useMemo(() => {
+    if (!selectedMapping) return null;
     const prefixed = `${activeSlot}.${selectedMapping.semanticName}`.toLowerCase();
     const sem = selectedMapping.semanticName.toLowerCase();
     const raw = selectedMapping.rawName.toLowerCase();
-    const tr = activeScript.tracks.find((t) => {
-      const n = t.target.toLowerCase();
-      return n === prefixed || ((activeSlot === 'A' || !hasModelB) && (n === sem || n === raw));
-    });
-    return tr?.keyframes || [];
+    return (
+      activeScript.tracks.find((t) => {
+        const n = t.target.toLowerCase();
+        return n === prefixed || ((activeSlot === 'A' || !hasModelB) && (n === sem || n === raw));
+      }) || null
+    );
   }, [activeScript, activeSlot, hasModelB, selectedMapping]);
+
+  const selectedTrackKeyframes = selectedBoneTrack?.keyframes || [];
 
   return (
     <div className="space-y-4">
@@ -1164,6 +1436,32 @@ export function ThreeDStudioTab() {
 
           <button
             type="button"
+            onClick={() => loadPresetScript(BULLET_HAIL_SCRIPT)}
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors ${
+              activeScript.name === BULLET_HAIL_SCRIPT.name
+                ? 'border-zinc-950 bg-zinc-950 text-white dark:border-white dark:bg-white dark:text-zinc-950'
+                : 'border-zinc-300 text-zinc-800 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800'
+            }`}
+          >
+            <ShieldAlert className="h-3.5 w-3.5" />
+            Kugelhagel vs A
+          </button>
+
+          <button
+            type="button"
+            onClick={() => loadPresetScript(SPHERE_EXPLOSION_SCRIPT)}
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors ${
+              activeScript.name === SPHERE_EXPLOSION_SCRIPT.name
+                ? 'border-zinc-950 bg-zinc-950 text-white dark:border-white dark:bg-white dark:text-zinc-950'
+                : 'border-zinc-300 text-zinc-800 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800'
+            }`}
+          >
+            <FlameKindling className="h-3.5 w-3.5" />
+            Sphären-Explosion
+          </button>
+
+          <button
+            type="button"
             onClick={openWebGeminiContextModal}
             className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-zinc-900 bg-zinc-100 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-zinc-200 dark:border-zinc-200 dark:bg-zinc-900 dark:text-white dark:hover:bg-zinc-800"
           >
@@ -1195,12 +1493,28 @@ export function ThreeDStudioTab() {
             <div ref={canvasMountRef} className="h-full w-full" />
 
             {/* Top-left subtle info */}
-            <div className="pointer-events-none absolute top-3 left-3 z-10 flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-950/90 px-2.5 py-1 text-[11px] font-medium text-zinc-200">
+            <div className="pointer-events-none absolute top-3 left-3 z-10 flex flex-wrap items-center gap-2 rounded-md border border-zinc-800 bg-zinc-950/90 px-2.5 py-1 text-[11px] font-medium text-zinc-200">
               <span>{activeScript.name}</span>
               <span className="text-zinc-500">/</span>
               <span className="font-mono text-zinc-400">
                 {selectedMapping ? selectedMapping.semanticName : 'Kein Bone'}
               </span>
+              {hasModelB && (
+                <>
+                  <span className="text-zinc-600">·</span>
+                  <span className="font-mono tabular-nums text-zinc-300">
+                    A↔B {liveActorDist.toFixed(2)}m
+                  </span>
+                </>
+              )}
+              {liveDynamicCount > 0 && (
+                <>
+                  <span className="text-zinc-600">·</span>
+                  <span className="font-mono tabular-nums text-amber-300">
+                    {liveDynamicCount} Obj
+                  </span>
+                </>
+              )}
             </div>
 
             {/* Top-right Viewport Quick Tools */}
@@ -1361,8 +1675,137 @@ export function ThreeDStudioTab() {
                     className="absolute top-0 h-2 w-2 -translate-x-1/2 rounded-full bg-zinc-400"
                   />
                 ))}
+                {(activeScript.objects || []).map((obj, idx) => (
+                  <button
+                    key={`o-${obj.id}-${idx}`}
+                    type="button"
+                    title={`Temp-Objekt: ${obj.id} (${obj.shape}) ${obj.tStart}s–${obj.tEnd}s`}
+                    onClick={() => scrubTo(obj.tStart)}
+                    style={{left: `${(obj.tStart / Math.max(0.1, activeScript.durationSec)) * 100}%`}}
+                    className="absolute top-0 h-2 w-2 -translate-x-1/2 rounded-full bg-amber-400"
+                  />
+                ))}
+                {(activeScript.swarms || []).map((sw, idx) => (
+                  <button
+                    key={`sw-${sw.id}-${idx}`}
+                    type="button"
+                    title={`Schwarm: ${sw.id} (${sw.count}x ${sw.shape}) ${sw.tStart}s–${sw.tEnd}s`}
+                    onClick={() => scrubTo(sw.tStart)}
+                    style={{left: `${(sw.tStart / Math.max(0.1, activeScript.durationSec)) * 100}%`}}
+                    className="absolute top-0 h-2 w-2 -translate-x-1/2 rounded-full bg-red-400"
+                  />
+                ))}
               </div>
             </div>
+
+            {/* Sequence Spline Smoothing Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-200 pt-2 text-[11px] dark:border-zinc-800">
+              <span className="text-zinc-500">
+                Sequenz-Smoothing (<span className="font-mono">{Math.round(sequenceSmoothing * 100)}%</span>):
+              </span>
+              <div className="flex items-center gap-2">
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={sequenceSmoothing}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    setSequenceSmoothing(val);
+                    sequenceSmoothingRef.current = val;
+                    if (!playingRef.current) {
+                      scrubTo(playheadRef.current, val);
+                    }
+                  }}
+                  className="vs-range w-28"
+                />
+                {[
+                  {v: 0, label: '0% Einzel-Poses'},
+                  {v: 0.85, label: '85% Sequenz'},
+                  {v: 1, label: '100% Spline'},
+                ].map((opt) => (
+                  <button
+                    key={opt.label}
+                    type="button"
+                    onClick={() => {
+                      setSequenceSmoothing(opt.v);
+                      sequenceSmoothingRef.current = opt.v;
+                      if (!playingRef.current) {
+                        scrubTo(playheadRef.current, opt.v);
+                      }
+                    }}
+                    className={`rounded border px-1.5 py-0.5 text-[10px] ${
+                      Math.abs(sequenceSmoothing - opt.v) < 0.03
+                        ? 'border-zinc-900 bg-zinc-900 text-white dark:border-white dark:bg-white dark:text-zinc-950'
+                        : 'border-zinc-300 text-zinc-500 hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {hasModelB && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-200 pt-2 text-[11px] dark:border-zinc-800">
+                <span className="text-zinc-500">
+                  Basis-Abstand A ↔ B (<span className="font-mono">{defaultDuoDist.toFixed(2)}m</span>):
+                </span>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="range"
+                    min={0.65}
+                    max={3.5}
+                    step={0.05}
+                    value={defaultDuoDist}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      setDefaultDuoDist(val);
+                      defaultDuoDistRef.current = val;
+                      if (activeScriptRef.current.layout?.dist !== undefined) {
+                        const updated: RigAnimationScript = {
+                          ...activeScriptRef.current,
+                          layout: {...activeScriptRef.current.layout, dist: val},
+                        };
+                        activeScriptRef.current = updated;
+                        setActiveScript(updated);
+                        setScriptText(formatScriptText(updated));
+                      }
+                      syncSceneLayout();
+                    }}
+                    className="vs-range w-28"
+                  />
+                  {[
+                    {d: 0.9, label: 'Clinch'},
+                    {d: 1.25, label: 'Nahkampf'},
+                    {d: 2.2, label: 'Dash'},
+                  ].map((p) => (
+                    <button
+                      key={p.label}
+                      type="button"
+                      onClick={() => {
+                        setDefaultDuoDist(p.d);
+                        defaultDuoDistRef.current = p.d;
+                        if (activeScriptRef.current.layout?.dist !== undefined) {
+                          const updated: RigAnimationScript = {
+                            ...activeScriptRef.current,
+                            layout: {...activeScriptRef.current.layout, dist: p.d},
+                          };
+                          activeScriptRef.current = updated;
+                          setActiveScript(updated);
+                          setScriptText(formatScriptText(updated));
+                        }
+                        syncSceneLayout();
+                      }}
+                      className="rounded border border-zinc-300 px-1.5 py-0.5 text-[10px] hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Quick Script Presets */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-200 pt-2.5 text-xs dark:border-zinc-800">
@@ -1374,6 +1817,8 @@ export function ThreeDStudioTab() {
                   WAVE_GREET_SCRIPT,
                   ANIME_CLASH_DUO_SCRIPT,
                   ANIME_20S_FIGHT_SCRIPT,
+                  BULLET_HAIL_SCRIPT,
+                  SPHERE_EXPLOSION_SCRIPT,
                 ].map((preset) => (
                     <button
                       key={preset.name}
@@ -1398,6 +1843,9 @@ export function ThreeDStudioTab() {
                     playingRef.current = false;
                     resetRigToRestPose(modelRef.current.nodes);
                     if (modelBRef.current) resetRigToRestPose(modelBRef.current.nodes);
+                    dynamicEngineRef.current?.clearSimulation();
+                    particleSysRef.current?.clear();
+                    setLiveDynamicCount(0);
                     syncPoseReadout();
                   }
                 }}
@@ -1411,13 +1859,14 @@ export function ThreeDStudioTab() {
 
         {/* Right Column: Rig Mapping, AI & Script, Manual Pose, Particles */}
         <section className="xl:col-span-5 flex flex-col rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950/70">
-          {/* 4 Studio Tabs */}
-          <div className="grid grid-cols-4 gap-1 rounded-lg border border-zinc-200 p-1 dark:border-zinc-800">
+          {/* 5 Studio Tabs */}
+          <div className="grid grid-cols-5 gap-1 rounded-lg border border-zinc-200 p-1 dark:border-zinc-800">
             {[
-              {id: 'rig', label: 'Rig & Namen', icon: Bone},
+              {id: 'rig', label: 'Rig', icon: Bone},
               {id: 'ai-script', label: 'KI & Script', icon: Wand2},
               {id: 'manual', label: 'Manuell', icon: Sliders},
               {id: 'particles', label: 'Partikel', icon: Flame},
+              {id: 'materials', label: 'Material', icon: Palette},
             ].map((tab) => {
               const Icon = tab.icon;
               return (
@@ -1425,7 +1874,7 @@ export function ThreeDStudioTab() {
                   key={tab.id}
                   type="button"
                   onClick={() => setStudioTab(tab.id as StudioTab)}
-                  className={`inline-flex items-center justify-center gap-1 rounded-md py-1.5 text-xs font-medium transition-colors ${
+                  className={`inline-flex items-center justify-center gap-1 rounded-md py-1.5 text-[11px] font-medium transition-colors ${
                     studioTab === tab.id
                       ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
                       : 'text-zinc-600 hover:text-zinc-950 dark:text-zinc-400 dark:hover:text-white'
@@ -1883,9 +2332,38 @@ export function ThreeDStudioTab() {
 
                 {/* Keyframe List for Selected Bone */}
                 <div className="space-y-1.5 border-t border-zinc-200 pt-3 dark:border-zinc-800">
-                  <p className="text-[11px] font-medium text-zinc-500">
-                    Keyframes auf „{selectedMapping?.semanticName}“ ({selectedTrackKeyframes.length})
-                  </p>
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-[11px] font-medium text-zinc-500">
+                      Keyframes auf „{selectedMapping?.semanticName}“ ({selectedTrackKeyframes.length})
+                    </p>
+                    {selectedBoneTrack && (
+                      <select
+                        value={selectedBoneTrack.easing || 'easeInOut'}
+                        onChange={(e) => {
+                          const nextEasing = e.target.value as RigAnimationScript['tracks'][number]['easing'];
+                          setActiveScript((prev) => {
+                            const updated: RigAnimationScript = {
+                              ...prev,
+                              tracks: prev.tracks.map((tr) =>
+                                tr === selectedBoneTrack ? {...tr, easing: nextEasing} : tr,
+                              ),
+                            };
+                            setScriptText(formatScriptText(updated));
+                            return updated;
+                          });
+                        }}
+                        title="Track-Interpolation zwischen Keyframes"
+                        className="rounded border border-zinc-300 bg-white px-1.5 py-0.5 text-[10px] dark:border-zinc-700 dark:bg-zinc-900"
+                      >
+                        <option value="smooth">Spline-Sequenz (sm)</option>
+                        <option value="easeInOut">EaseInOut (io)</option>
+                        <option value="linear">Linear (l)</option>
+                        <option value="easeIn">EaseIn (i)</option>
+                        <option value="easeOut">EaseOut (o)</option>
+                        <option value="bounce">Bounce (b)</option>
+                      </select>
+                    )}
+                  </div>
                   {selectedTrackKeyframes.length === 0 ? (
                     <p className="text-[11px] text-zinc-400">
                       Noch keine Keyframes auf diesem Bone. Pose anpassen & speichern.
@@ -2172,6 +2650,327 @@ export function ThreeDStudioTab() {
                 )}
               </div>
             )}
+
+            {/* TAB 5: Material & Textur Support */}
+            {studioTab === 'materials' && (() => {
+              const slots = activeSlot === 'B' && hasModelB ? materialSlotsB : materialSlotsA;
+              const currentSlot =
+                selectedMatSlotKey === '__all__'
+                  ? slots[0]
+                  : slots.find((s) => s.key === selectedMatSlotKey) || slots[0];
+
+              const readFileAsDataUrl = (file: File) =>
+                new Promise<string>((resolve, reject) => {
+                  const reader = new FileReader();
+                  reader.onload = () => resolve(String(reader.result || ''));
+                  reader.onerror = () => reject(reader.error);
+                  reader.readAsDataURL(file);
+                });
+
+              return (
+                <div className="space-y-4">
+                  {hasModelB && (
+                    <div className="grid grid-cols-2 gap-1 rounded-md border border-zinc-200 p-1 dark:border-zinc-800">
+                      {(['A', 'B'] as const).map((slot) => (
+                        <button
+                          key={slot}
+                          type="button"
+                          onClick={() => {
+                            setActiveSlot(slot);
+                            activeSlotRef.current = slot;
+                            setSelectedMatSlotKey('__all__');
+                          }}
+                          className={`rounded py-1 text-xs font-semibold transition-colors ${
+                            activeSlot === slot
+                              ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
+                              : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-white'
+                          }`}
+                        >
+                          Modell {slot} ({slot === 'A' ? materialSlotsA.length : materialSlotsB.length} Slots)
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {materialNotice && (
+                    <div className="flex items-center justify-between gap-2 rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-[11px] text-zinc-800 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200">
+                      <span>{materialNotice}</span>
+                      <button
+                        type="button"
+                        onClick={() => setMaterialNotice(null)}
+                        className="text-zinc-500 hover:text-zinc-900 dark:hover:text-white"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Material Slot Selector & Reset */}
+                  <div className="flex items-end gap-2">
+                    <div className="flex-1">
+                      <label className="text-[11px] text-zinc-500">
+                        Material-Slot {hasModelB ? `(Modell ${activeSlot})` : ''}
+                      </label>
+                      <select
+                        value={selectedMatSlotKey}
+                        onChange={(e) => setSelectedMatSlotKey(e.target.value)}
+                        className="mt-1 w-full rounded-md border border-zinc-300 bg-white px-2.5 py-1.5 text-xs font-medium dark:border-zinc-700 dark:bg-zinc-900"
+                      >
+                        <option value="__all__">Alle Material-Slots ({slots.length})</option>
+                        {slots.map((s) => (
+                          <option key={s.key} value={s.key}>
+                            {s.name} ({s.meshCount} Meshes)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const mod = activeSlot === 'B' && modelBRef.current ? modelBRef.current : modelRef.current;
+                        if (!mod) return;
+                        resetModelMaterials(mod.root, shaderModeRef.current);
+                        refreshMaterialSlots(activeSlot);
+                        setMaterialNotice('Materialien auf Standard zurückgesetzt.');
+                      }}
+                      className="rounded-md border border-zinc-300 px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                    >
+                      Reset
+                    </button>
+                  </div>
+
+                  {/* Quick Surface Presets */}
+                  <div className="space-y-1.5">
+                    <span className="text-[11px] text-zinc-500">Material-Presets</span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {[
+                        {label: 'Matte Rüstung', patch: {roughness: 0.72, metalness: 0.08, emissiveIntensity: 0}},
+                        {label: 'Chrom / Metall', patch: {color: '#e4e4e7', roughness: 0.14, metalness: 0.94, emissiveIntensity: 0}},
+                        {label: 'Gold', patch: {color: '#eab308', roughness: 0.24, metalness: 0.92, emissiveIntensity: 0}},
+                        {label: 'Obsidian', patch: {color: '#18181b', roughness: 0.28, metalness: 0.45, emissiveIntensity: 0}},
+                        {label: 'Energy Glow', patch: {emissive: '#38bdf8', emissiveIntensity: 1.4, roughness: 0.25}},
+                      ].map((p) => (
+                        <button
+                          key={p.label}
+                          type="button"
+                          onClick={() => void handleApplyMaterialPatch(p.patch)}
+                          className="rounded border border-zinc-300 px-2 py-1 text-[11px] font-medium text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {currentSlot && (
+                    <>
+                      {/* PBR Colors & Sliders */}
+                      <div className="space-y-2.5 border-t border-zinc-200 pt-3 dark:border-zinc-800">
+                        <div className="grid grid-cols-2 gap-3">
+                          <div>
+                            <label className="text-[11px] text-zinc-500">Basis-Farbe (Tint)</label>
+                            <div className="mt-1 flex items-center gap-2">
+                              <input
+                                type="color"
+                                value={currentSlot.color}
+                                onChange={(e) => void handleApplyMaterialPatch({color: e.target.value})}
+                                className="h-7 w-10 cursor-pointer rounded border border-zinc-300 bg-transparent dark:border-zinc-700"
+                              />
+                              <span className="font-mono text-[11px] text-zinc-500">{currentSlot.color}</span>
+                            </div>
+                          </div>
+                          <div>
+                            <label className="text-[11px] text-zinc-500">Emissive-Farbe</label>
+                            <div className="mt-1 flex items-center gap-2">
+                              <input
+                                type="color"
+                                value={currentSlot.emissive}
+                                onChange={(e) => void handleApplyMaterialPatch({emissive: e.target.value})}
+                                className="h-7 w-10 cursor-pointer rounded border border-zinc-300 bg-transparent dark:border-zinc-700"
+                              />
+                              <span className="font-mono text-[11px] text-zinc-500">{currentSlot.emissive}</span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {[
+                          {label: 'Rauheit (Roughness)', val: currentSlot.roughness, min: 0, max: 1, step: 0.02, key: 'roughness' as const},
+                          {label: 'Metall (Metalness)', val: currentSlot.metalness, min: 0, max: 1, step: 0.02, key: 'metalness' as const},
+                          {label: 'Leuchtstärke (Emissive)', val: currentSlot.emissiveIntensity, min: 0, max: 3, step: 0.05, key: 'emissiveIntensity' as const},
+                          {label: 'Deckkraft (Opacity)', val: currentSlot.opacity, min: 0.1, max: 1, step: 0.02, key: 'opacity' as const},
+                        ].map((ctrl) => (
+                          <div key={ctrl.key}>
+                            <div className="flex justify-between text-[11px]">
+                              <span className="text-zinc-500">{ctrl.label}</span>
+                              <span className="font-mono tabular-nums">{ctrl.val.toFixed(2)}</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={ctrl.min}
+                              max={ctrl.max}
+                              step={ctrl.step}
+                              value={ctrl.val}
+                              onChange={(e) => void handleApplyMaterialPatch({[ctrl.key]: Number(e.target.value)})}
+                              className="vs-range mt-1 w-full"
+                            />
+                          </div>
+                        ))}
+
+                        <label className="flex items-center gap-2 text-[11px] text-zinc-600 dark:text-zinc-300">
+                          <input
+                            type="checkbox"
+                            checked={currentSlot.doubleSided}
+                            onChange={(e) => void handleApplyMaterialPatch({doubleSided: e.target.checked})}
+                            className="accent-zinc-950 dark:accent-white"
+                          />
+                          Beidseitig rendern (DoubleSide)
+                        </label>
+                      </div>
+
+                      {/* Texture Maps (Albedo / Bump / Roughness / Emissive) */}
+                      <div className="space-y-2 border-t border-zinc-200 pt-3 dark:border-zinc-800">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-semibold">Textur-Maps</span>
+                          <span className="text-[10px] text-zinc-500">Seamless RepeatWrapping aktiv</span>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          {(
+                            [
+                              {key: 'albedoDataUrl', label: 'Albedo / Farbe', active: currentSlot.hasAlbedoMap},
+                              {key: 'bumpDataUrl', label: 'Normal / Bump', active: currentSlot.hasBumpMap},
+                              {key: 'roughnessDataUrl', label: 'Roughness Map', active: currentSlot.hasRoughnessMap},
+                              {key: 'emissiveDataUrl', label: 'Emissive Map', active: currentSlot.hasEmissiveMap},
+                            ] as const
+                          ).map((mSlot) => (
+                            <div
+                              key={mSlot.key}
+                              className="rounded-lg border border-zinc-200 p-2 dark:border-zinc-800 space-y-1.5"
+                            >
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="text-[11px] font-medium truncate">{mSlot.label}</span>
+                                <span
+                                  className={`font-mono text-[10px] ${
+                                    mSlot.active ? 'text-emerald-500' : 'text-zinc-400'
+                                  }`}
+                                >
+                                  {mSlot.active ? 'Aktiv' : 'Leer'}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1">
+                                <label className="flex-1 cursor-pointer rounded border border-zinc-300 px-2 py-1 text-center text-[10px] font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800">
+                                  Laden
+                                  <input
+                                    type="file"
+                                    accept="image/*"
+                                    className="hidden"
+                                    onChange={async (e) => {
+                                      const f = e.target.files?.[0];
+                                      if (!f) return;
+                                      const dataUrl = await readFileAsDataUrl(f);
+                                      await handleApplyMaterialPatch({
+                                        ...(mSlot.key === 'albedoDataUrl' ? {color: '#ffffff'} : {}),
+                                        [mSlot.key]: dataUrl,
+                                      });
+                                      e.target.value = '';
+                                    }}
+                                  />
+                                </label>
+                                {mSlot.active && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleApplyMaterialPatch({[mSlot.key]: null})}
+                                    className="rounded border border-zinc-300 px-1.5 py-1 text-[10px] text-zinc-500 hover:text-red-500 dark:border-zinc-700"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+
+                        {/* UV Tiling & Offset */}
+                        <div className="grid grid-cols-2 gap-2 pt-1">
+                          <div>
+                            <div className="flex justify-between text-[11px]">
+                              <span className="text-zinc-500">Kacheln U</span>
+                              <span className="font-mono">{currentSlot.repeatU.toFixed(1)}×</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0.5}
+                              max={10}
+                              step={0.5}
+                              value={currentSlot.repeatU}
+                              onChange={(e) => void handleApplyMaterialPatch({repeatU: Number(e.target.value)})}
+                              className="vs-range mt-1 w-full"
+                            />
+                          </div>
+                          <div>
+                            <div className="flex justify-between text-[11px]">
+                              <span className="text-zinc-500">Kacheln V</span>
+                              <span className="font-mono">{currentSlot.repeatV.toFixed(1)}×</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0.5}
+                              max={10}
+                              step={0.5}
+                              value={currentSlot.repeatV}
+                              onChange={(e) => void handleApplyMaterialPatch({repeatV: Number(e.target.value)})}
+                              className="vs-range mt-1 w-full"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {/* Quick Pick from Texture Lager */}
+                  <div className="space-y-2 border-t border-zinc-200 pt-3 dark:border-zinc-800">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold">Aus Textur-Lager zuweisen</span>
+                      <span className="font-mono text-[10px] text-zinc-500">{lagerTextures.length} gespeichert</span>
+                    </div>
+                    {lagerTextures.length === 0 ? (
+                      <p className="text-[11px] text-zinc-400">
+                        Noch keine Texturen im Lager. Erzeuge Texturen im „Texture Generator“ und speichere sie dort oder sende sie direkt hierher.
+                      </p>
+                    ) : (
+                      <div className="grid grid-cols-3 gap-2">
+                        {lagerTextures.slice(0, 9).map((tex) => (
+                          <button
+                            key={tex.id}
+                            type="button"
+                            onClick={() =>
+                              void handleApplyMaterialPatch({
+                                color: '#ffffff',
+                                albedoDataUrl: tex.albedoDataUrl,
+                                ...(tex.bumpDataUrl ? {bumpDataUrl: tex.bumpDataUrl} : {}),
+                                ...(tex.roughnessDataUrl ? {roughnessDataUrl: tex.roughnessDataUrl} : {}),
+                              })
+                            }
+                            className="group overflow-hidden rounded-lg border border-zinc-200 text-left hover:border-zinc-950 dark:border-zinc-800 dark:hover:border-white"
+                          >
+                            <div className="aspect-square w-full overflow-hidden bg-zinc-900">
+                              <img
+                                src={tex.albedoDataUrl}
+                                alt={tex.name}
+                                className="h-full w-full object-cover transition-transform group-hover:scale-105"
+                              />
+                            </div>
+                            <div className="px-1.5 py-1">
+                              <p className="truncate text-[10px] font-medium">{tex.name}</p>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         </section>
       </div>

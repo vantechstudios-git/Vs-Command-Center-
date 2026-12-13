@@ -10,6 +10,8 @@ import type {
   RigBoneMapping,
   ScriptEasing,
   ScriptKeyframe,
+  StudioMaterialPatch,
+  StudioMaterialSlotInfo,
   StudioShaderMode,
 } from '../shared/types';
 
@@ -39,6 +41,10 @@ const _deltaQuat = new THREE.Quaternion();
 const _targetQuat = new THREE.Quaternion();
 const _qA = new THREE.Quaternion();
 const _qB = new THREE.Quaternion();
+const _q0 = new THREE.Quaternion();
+const _q2 = new THREE.Quaternion();
+const _q3 = new THREE.Quaternion();
+const _qSpline = new THREE.Quaternion();
 const _vA = new THREE.Vector3();
 const _vB = new THREE.Vector3();
 const _sA = new THREE.Vector3();
@@ -412,24 +418,25 @@ export function createHumanoidTestRig(variant: 'A' | 'B' = 'A'): LoadedStudioMod
   // Studio PBR materials with distinct contrast between Fighter A (Silver/White) and Fighter B (Obsidian/White Visor)
   const matArmorLight =
     variant === 'B'
-      ? new THREE.MeshStandardMaterial({color: 0x18181b, roughness: 0.36, metalness: 0.32})
-      : new THREE.MeshStandardMaterial({color: 0xe4e4e7, roughness: 0.34, metalness: 0.25});
+      ? new THREE.MeshStandardMaterial({name: 'Rüstung_Haupt', color: 0x18181b, roughness: 0.36, metalness: 0.32})
+      : new THREE.MeshStandardMaterial({name: 'Rüstung_Haupt', color: 0xe4e4e7, roughness: 0.34, metalness: 0.25});
   const matArmorDark =
     variant === 'B'
-      ? new THREE.MeshStandardMaterial({color: 0x3f3f46, roughness: 0.52, metalness: 0.25})
-      : new THREE.MeshStandardMaterial({color: 0x27272a, roughness: 0.58, metalness: 0.18});
-  const matJoint = new THREE.MeshStandardMaterial({color: 0x71717a, roughness: 0.25, metalness: 0.82});
+      ? new THREE.MeshStandardMaterial({name: 'Rüstung_Dunkel', color: 0x3f3f46, roughness: 0.52, metalness: 0.25})
+      : new THREE.MeshStandardMaterial({name: 'Rüstung_Dunkel', color: 0x27272a, roughness: 0.58, metalness: 0.18});
+  const matJoint = new THREE.MeshStandardMaterial({name: 'Gelenk_Metall', color: 0x71717a, roughness: 0.25, metalness: 0.82});
   const matVisor =
     variant === 'B'
       ? new THREE.MeshStandardMaterial({
+          name: 'Visor_Glow',
           color: 0xffffff,
           emissive: 0xffffff,
           emissiveIntensity: 0.35,
           roughness: 0.1,
           metalness: 0.4,
         })
-      : new THREE.MeshStandardMaterial({color: 0x09090b, roughness: 0.08, metalness: 0.92});
-  const matTrim = new THREE.MeshStandardMaterial({color: 0xffffff, roughness: 0.18, metalness: 0.7});
+      : new THREE.MeshStandardMaterial({name: 'Visor_Glow', color: 0x09090b, roughness: 0.08, metalness: 0.92});
+  const matTrim = new THREE.MeshStandardMaterial({name: 'Akzent_Trim', color: 0xffffff, roughness: 0.18, metalness: 0.7});
 
   const makeBone = (name: string, x: number, y: number, z: number): THREE.Bone => {
     const b = new THREE.Bone();
@@ -845,7 +852,7 @@ function getToonGradient(): THREE.DataTexture {
   return tex;
 }
 
-// Apply simple shader mode across model while preserving original PBR textures/materials for restoration
+// Apply shader mode across model while preserving original/edited PBR textures & materials
 export function applyStudioShader(root: THREE.Object3D, mode: StudioShaderMode) {
   root.traverse((child) => {
     if (!(child as THREE.Mesh).isMesh) return;
@@ -857,12 +864,20 @@ export function applyStudioShader(root: THREE.Object3D, mode: StudioShaderMode) 
 
     const origMat = mesh.userData.__origMaterial as THREE.Material | THREE.Material[];
     const sampleOrig = Array.isArray(origMat) ? origMat[0] : origMat;
+    const std = sampleOrig as THREE.MeshStandardMaterial;
     const baseColor =
-      sampleOrig && 'color' in sampleOrig && (sampleOrig as THREE.MeshStandardMaterial).color instanceof THREE.Color
-        ? (sampleOrig as THREE.MeshStandardMaterial).color.clone()
-        : new THREE.Color(0xd4d4d8);
-    const baseMap =
-      sampleOrig && 'map' in sampleOrig ? (sampleOrig as THREE.MeshStandardMaterial).map : null;
+      std && std.color instanceof THREE.Color ? std.color.clone() : new THREE.Color(0xd4d4d8);
+    const baseMap = std && 'map' in std ? std.map : null;
+    const bumpMap = std && 'bumpMap' in std ? std.bumpMap : null;
+    const roughnessMap = std && 'roughnessMap' in std ? std.roughnessMap : null;
+    const emissiveMap = std && 'emissiveMap' in std ? std.emissiveMap : null;
+    const emissiveColor =
+      std && std.emissive instanceof THREE.Color ? std.emissive.clone() : new THREE.Color(0x000000);
+    const emissiveIntensity = typeof std?.emissiveIntensity === 'number' ? std.emissiveIntensity : 1;
+    const roughnessVal = typeof std?.roughness === 'number' ? std.roughness : 0.45;
+    const metalnessVal = typeof std?.metalness === 'number' ? std.metalness : 0.25;
+    const opacityVal = typeof std?.opacity === 'number' ? std.opacity : 1;
+    const sideVal = std?.side ?? THREE.FrontSide;
 
     // Dispose temporary shader material created earlier
     if (mesh.material !== origMat && mesh.material instanceof THREE.Material) {
@@ -878,6 +893,14 @@ export function applyStudioShader(root: THREE.Object3D, mode: StudioShaderMode) 
       mesh.material = new THREE.MeshToonMaterial({
         color: baseColor,
         map: baseMap,
+        bumpMap,
+        bumpScale: bumpMap ? 0.03 : 1,
+        emissive: emissiveColor,
+        emissiveMap,
+        emissiveIntensity,
+        transparent: opacityVal < 0.99,
+        opacity: opacityVal,
+        side: sideVal,
         gradientMap: getToonGradient(),
       });
       return;
@@ -886,8 +909,11 @@ export function applyStudioShader(root: THREE.Object3D, mode: StudioShaderMode) 
     if (mode === 'clay') {
       mesh.material = new THREE.MeshStandardMaterial({
         color: 0xd4d4d8,
+        bumpMap,
+        bumpScale: bumpMap ? 0.025 : 1,
         roughness: 0.88,
         metalness: 0.04,
+        side: sideVal,
       });
       return;
     }
@@ -902,10 +928,19 @@ export function applyStudioShader(root: THREE.Object3D, mode: StudioShaderMode) 
 
     if (mode === 'rim') {
       const mat = new THREE.MeshStandardMaterial({
-        color: baseColor.clone().multiplyScalar(0.55),
+        color: baseColor.clone().multiplyScalar(0.65),
         map: baseMap,
-        roughness: 0.42,
-        metalness: 0.25,
+        bumpMap,
+        bumpScale: bumpMap ? 0.03 : 1,
+        roughnessMap,
+        roughness: roughnessVal,
+        metalness: metalnessVal,
+        emissive: emissiveColor,
+        emissiveMap,
+        emissiveIntensity,
+        transparent: opacityVal < 0.99,
+        opacity: opacityVal,
+        side: sideVal,
       });
       mat.onBeforeCompile = (shader) => {
         shader.fragmentShader = shader.fragmentShader.replace(
@@ -943,6 +978,247 @@ export function applyStudioShader(root: THREE.Object3D, mode: StudioShaderMode) 
   });
 }
 
+// --- Material Inspector, Texture Map Assignment & GPU-safe Disposal ---
+
+interface MaterialFactorySnapshot {
+  colorHex: string;
+  roughness: number;
+  metalness: number;
+  emissiveHex: string;
+  emissiveIntensity: number;
+  opacity: number;
+  side: THREE.Side;
+  map: THREE.Texture | null;
+  bumpMap: THREE.Texture | null;
+  roughnessMap: THREE.Texture | null;
+  emissiveMap: THREE.Texture | null;
+}
+
+const factorySnapshots = new WeakMap<THREE.Material, MaterialFactorySnapshot>();
+const textureLoader = new THREE.TextureLoader();
+
+function ensureFactorySnapshot(mat: THREE.Material) {
+  if (factorySnapshots.has(mat)) return;
+  const std = mat as THREE.MeshStandardMaterial;
+  factorySnapshots.set(mat, {
+    colorHex: std.color instanceof THREE.Color ? `#${std.color.getHexString()}` : '#d4d4d8',
+    roughness: typeof std.roughness === 'number' ? std.roughness : 0.45,
+    metalness: typeof std.metalness === 'number' ? std.metalness : 0.2,
+    emissiveHex: std.emissive instanceof THREE.Color ? `#${std.emissive.getHexString()}` : '#000000',
+    emissiveIntensity: typeof std.emissiveIntensity === 'number' ? std.emissiveIntensity : 0,
+    opacity: typeof std.opacity === 'number' ? std.opacity : 1,
+    side: std.side ?? THREE.FrontSide,
+    map: std.map ?? null,
+    bumpMap: std.bumpMap ?? null,
+    roughnessMap: std.roughnessMap ?? null,
+    emissiveMap: std.emissiveMap ?? null,
+  });
+}
+
+function collectModelOriginalMaterials(root: THREE.Object3D): Map<THREE.Material, number> {
+  const counts = new Map<THREE.Material, number>();
+  root.traverse((child) => {
+    if (!(child as THREE.Mesh).isMesh) return;
+    const mesh = child as THREE.Mesh;
+    if (!mesh.userData.__origMaterial) {
+      mesh.userData.__origMaterial = mesh.material;
+    }
+    const orig = mesh.userData.__origMaterial as THREE.Material | THREE.Material[];
+    const list = Array.isArray(orig) ? orig : [orig];
+    for (const mat of list) {
+      if (!mat) continue;
+      ensureFactorySnapshot(mat);
+      counts.set(mat, (counts.get(mat) || 0) + 1);
+    }
+  });
+  return counts;
+}
+
+export function extractModelMaterials(root: THREE.Object3D): StudioMaterialSlotInfo[] {
+  const counts = collectModelOriginalMaterials(root);
+  const slots: StudioMaterialSlotInfo[] = [];
+  let idx = 1;
+  counts.forEach((meshCount, mat) => {
+    const std = mat as THREE.MeshStandardMaterial;
+    const sampleTex = std.map || std.bumpMap || std.roughnessMap || std.emissiveMap || null;
+    slots.push({
+      key: mat.uuid,
+      name: mat.name?.trim() || `Material_${idx}`,
+      meshCount,
+      color: std.color instanceof THREE.Color ? `#${std.color.getHexString()}` : '#d4d4d8',
+      roughness: typeof std.roughness === 'number' ? std.roughness : 0.45,
+      metalness: typeof std.metalness === 'number' ? std.metalness : 0.2,
+      emissive: std.emissive instanceof THREE.Color ? `#${std.emissive.getHexString()}` : '#000000',
+      emissiveIntensity: typeof std.emissiveIntensity === 'number' ? std.emissiveIntensity : 0,
+      opacity: typeof std.opacity === 'number' ? std.opacity : 1,
+      doubleSided: std.side === THREE.DoubleSide,
+      repeatU: sampleTex ? Number(sampleTex.repeat.x.toFixed(2)) : 1,
+      repeatV: sampleTex ? Number(sampleTex.repeat.y.toFixed(2)) : 1,
+      offsetU: sampleTex ? Number(sampleTex.offset.x.toFixed(2)) : 0,
+      offsetV: sampleTex ? Number(sampleTex.offset.y.toFixed(2)) : 0,
+      hasAlbedoMap: Boolean(std.map),
+      hasBumpMap: Boolean(std.bumpMap),
+      hasRoughnessMap: Boolean(std.roughnessMap),
+      hasEmissiveMap: Boolean(std.emissiveMap),
+    });
+    idx++;
+  });
+  return slots;
+}
+
+function loadStudioTexture(dataUrl: string, isColor: boolean): Promise<THREE.Texture> {
+  return new Promise((resolve, reject) => {
+    textureLoader.load(
+      dataUrl,
+      (tex) => {
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.wrapT = THREE.RepeatWrapping;
+        tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+        tex.anisotropy = 4;
+        tex.userData.__studioCustom = true;
+        tex.needsUpdate = true;
+        resolve(tex);
+      },
+      undefined,
+      (err) => reject(err),
+    );
+  });
+}
+
+function disposeIfCustomTexture(tex: THREE.Texture | null | undefined) {
+  if (tex && tex.userData.__studioCustom) {
+    tex.dispose();
+  }
+}
+
+export async function applyMaterialPatchToModel(
+  root: THREE.Object3D,
+  slotKey: string,
+  patch: StudioMaterialPatch,
+  currentShaderMode: StudioShaderMode,
+): Promise<void> {
+  const counts = collectModelOriginalMaterials(root);
+  const targets = Array.from(counts.keys()).filter(
+    (mat) => slotKey === '__all__' || mat.uuid === slotKey,
+  );
+  if (targets.length === 0) return;
+
+  const [newAlbedo, newBump, newRough, newEmissive] = await Promise.all([
+    typeof patch.albedoDataUrl === 'string' ? loadStudioTexture(patch.albedoDataUrl, true) : null,
+    typeof patch.bumpDataUrl === 'string' ? loadStudioTexture(patch.bumpDataUrl, false) : null,
+    typeof patch.roughnessDataUrl === 'string' ? loadStudioTexture(patch.roughnessDataUrl, false) : null,
+    typeof patch.emissiveDataUrl === 'string' ? loadStudioTexture(patch.emissiveDataUrl, true) : null,
+  ]);
+
+  targets.forEach((mat, targetIdx) => {
+    const std = mat as THREE.MeshStandardMaterial;
+
+    if (patch.color !== undefined && std.color instanceof THREE.Color) {
+      std.color.set(patch.color);
+    }
+    if (patch.roughness !== undefined && 'roughness' in std) {
+      std.roughness = Math.max(0, Math.min(1, patch.roughness));
+    }
+    if (patch.metalness !== undefined && 'metalness' in std) {
+      std.metalness = Math.max(0, Math.min(1, patch.metalness));
+    }
+    if (patch.emissive !== undefined && std.emissive instanceof THREE.Color) {
+      std.emissive.set(patch.emissive);
+    }
+    if (patch.emissiveIntensity !== undefined && 'emissiveIntensity' in std) {
+      std.emissiveIntensity = Math.max(0, Math.min(5, patch.emissiveIntensity));
+    }
+    if (patch.opacity !== undefined) {
+      std.opacity = Math.max(0.05, Math.min(1, patch.opacity));
+      std.transparent = std.opacity < 0.99;
+    }
+    if (patch.doubleSided !== undefined) {
+      std.side = patch.doubleSided ? THREE.DoubleSide : THREE.FrontSide;
+    }
+
+    const assignMap = (
+      key: 'map' | 'bumpMap' | 'roughnessMap' | 'emissiveMap',
+      patchVal: string | null | undefined,
+      loadedTex: THREE.Texture | null,
+    ) => {
+      if (patchVal === null) {
+        if (targetIdx === targets.length - 1) disposeIfCustomTexture(std[key]);
+        std[key] = null;
+      } else if (loadedTex) {
+        const cloneOrDirect = targetIdx === 0 ? loadedTex : loadedTex.clone();
+        cloneOrDirect.needsUpdate = true;
+        cloneOrDirect.userData.__studioCustom = true;
+        disposeIfCustomTexture(std[key]);
+        std[key] = cloneOrDirect;
+        if (key === 'bumpMap' && 'bumpScale' in std) {
+          std.bumpScale = 0.03;
+        }
+        if (key === 'emissiveMap' && std.emissive instanceof THREE.Color && std.emissive.getHex() === 0) {
+          std.emissive.set(0xffffff);
+          if (!std.emissiveIntensity) std.emissiveIntensity = 1;
+        }
+      }
+    };
+
+    assignMap('map', patch.albedoDataUrl, newAlbedo);
+    assignMap('bumpMap', patch.bumpDataUrl, newBump);
+    assignMap('roughnessMap', patch.roughnessDataUrl, newRough);
+    assignMap('emissiveMap', patch.emissiveDataUrl, newEmissive);
+
+    // Sync UV Repeat / Offset across all active textures on this material
+    const maps = [std.map, std.bumpMap, std.roughnessMap, std.emissiveMap].filter(
+      (t): t is THREE.Texture => Boolean(t),
+    );
+    for (const tex of maps) {
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      if (patch.repeatU !== undefined || patch.repeatV !== undefined) {
+        tex.repeat.set(
+          Math.max(0.1, patch.repeatU ?? tex.repeat.x),
+          Math.max(0.1, patch.repeatV ?? tex.repeat.y),
+        );
+      }
+      if (patch.offsetU !== undefined || patch.offsetV !== undefined) {
+        tex.offset.set(patch.offsetU ?? tex.offset.x, patch.offsetV ?? tex.offset.y);
+      }
+      tex.needsUpdate = true;
+    }
+
+    std.needsUpdate = true;
+  });
+
+  applyStudioShader(root, currentShaderMode);
+}
+
+export function resetModelMaterials(root: THREE.Object3D, currentShaderMode: StudioShaderMode) {
+  const counts = collectModelOriginalMaterials(root);
+  counts.forEach((_cnt, mat) => {
+    const snap = factorySnapshots.get(mat);
+    if (!snap) return;
+    const std = mat as THREE.MeshStandardMaterial;
+    if (std.color instanceof THREE.Color) std.color.set(snap.colorHex);
+    if ('roughness' in std) std.roughness = snap.roughness;
+    if ('metalness' in std) std.metalness = snap.metalness;
+    if (std.emissive instanceof THREE.Color) std.emissive.set(snap.emissiveHex);
+    if ('emissiveIntensity' in std) std.emissiveIntensity = snap.emissiveIntensity;
+    std.opacity = snap.opacity;
+    std.transparent = snap.opacity < 0.99;
+    std.side = snap.side;
+
+    disposeIfCustomTexture(std.map);
+    disposeIfCustomTexture(std.bumpMap);
+    disposeIfCustomTexture(std.roughnessMap);
+    disposeIfCustomTexture(std.emissiveMap);
+
+    std.map = snap.map;
+    std.bumpMap = snap.bumpMap;
+    std.roughnessMap = snap.roughnessMap;
+    std.emissiveMap = snap.emissiveMap;
+    std.needsUpdate = true;
+  });
+  applyStudioShader(root, currentShaderMode);
+}
+
 function applyEasing(t: number, easing: ScriptEasing = 'easeInOut'): number {
   const c = Math.max(0, Math.min(1, t));
   switch (easing) {
@@ -965,24 +1241,87 @@ function applyEasing(t: number, easing: ScriptEasing = 'easeInOut'): number {
       const k = c - 2.625 / 2.75;
       return 7.5625 * k * k + 0.984375;
     }
+    case 'smooth':
+      return c * c * c * (c * (c * 6 - 15) + 10);
     case 'easeInOut':
     default:
       return c < 0.5 ? 2 * c * c : 1 - Math.pow(-2 * c + 2, 2) / 2;
   }
 }
 
-function sampleTrackAtTime(keyframes: ScriptKeyframe[], t: number, easing: ScriptEasing) {
-  if (keyframes.length === 0) return null;
-  const sorted = keyframes.length > 1 ? [...keyframes].sort((a, b) => a.t - b.t) : keyframes;
+export interface SampleTrackOptions {
+  smoothing?: number; // 0..1 Catmull-Rom sequence spline blend
+  loop?: boolean;
+}
 
-  if (t <= sorted[0].t || sorted.length === 1) {
+function evalHermite1D(
+  pPrev: number,
+  pA: number,
+  pB: number,
+  pNext: number,
+  dt0: number,
+  h: number,
+  dt2: number,
+  u: number,
+): number {
+  let mA = 0;
+  if (dt0 > 0.0001) {
+    if (Math.abs(pA - pPrev) > 1e-4 && Math.abs(pB - pA) > 1e-4) {
+      const v0 = (pA - pPrev) / dt0;
+      const v1 = (pB - pA) / h;
+      mA = (v0 * h + v1 * dt0) / (dt0 + h);
+      if (v0 * v1 < 0) mA *= 0.55;
+    }
+  } else if (Math.abs(pB - pA) > 1e-4) {
+    mA = ((pB - pA) / h) * 0.45;
+  }
+
+  let mB = 0;
+  if (dt2 > 0.0001) {
+    if (Math.abs(pB - pA) > 1e-4 && Math.abs(pNext - pB) > 1e-4) {
+      const v1 = (pB - pA) / h;
+      const v2 = (pNext - pB) / dt2;
+      mB = (v1 * dt2 + v2 * h) / (h + dt2);
+      if (v1 * v2 < 0) mB *= 0.55;
+    }
+  } else if (Math.abs(pB - pA) > 1e-4) {
+    mB = ((pB - pA) / h) * 0.45;
+  }
+
+  const u2 = u * u;
+  const u3 = u2 * u;
+  const h00 = 2 * u3 - 3 * u2 + 1;
+  const h10 = u3 - 2 * u2 + u;
+  const h01 = -2 * u3 + 3 * u2;
+  const h11 = u3 - u2;
+  return h00 * pA + h10 * (h * mA) + h01 * pB + h11 * (h * mB);
+}
+
+export function sampleTrackAtTime(
+  keyframes: ScriptKeyframe[],
+  t: number,
+  easing: ScriptEasing,
+  options?: SampleTrackOptions,
+) {
+  if (keyframes.length === 0) return null;
+  let alreadySorted = true;
+  for (let i = 1; i < keyframes.length; i++) {
+    if (keyframes[i].t < keyframes[i - 1].t) {
+      alreadySorted = false;
+      break;
+    }
+  }
+  const sorted = alreadySorted ? keyframes : [...keyframes].sort((a, b) => a.t - b.t);
+  const n = sorted.length;
+
+  if (t <= sorted[0].t || n === 1) {
     return {
       rot: sorted[0].rot,
       pos: sorted[0].pos,
       scale: sorted[0].scale,
     };
   }
-  const last = sorted[sorted.length - 1];
+  const last = sorted[n - 1];
   if (t >= last.t) {
     return {
       rot: last.rot,
@@ -992,7 +1331,7 @@ function sampleTrackAtTime(keyframes: ScriptKeyframe[], t: number, easing: Scrip
   }
 
   let idx = 0;
-  for (let i = 0; i < sorted.length - 1; i++) {
+  for (let i = 0; i < n - 1; i++) {
     if (t >= sorted[i].t && t <= sorted[i + 1].t) {
       idx = i;
       break;
@@ -1000,8 +1339,42 @@ function sampleTrackAtTime(keyframes: ScriptKeyframe[], t: number, easing: Scrip
   }
   const kfA = sorted[idx];
   const kfB = sorted[idx + 1];
-  const span = Math.max(0.0001, kfB.t - kfA.t);
-  const alpha = applyEasing((t - kfA.t) / span, easing);
+  const h = Math.max(0.0001, kfB.t - kfA.t);
+  const u = Math.max(0, Math.min(1, (t - kfA.t) / h));
+  const alpha = applyEasing(u, easing);
+
+  const rawSmoothing = Math.max(0, Math.min(1, options?.smoothing ?? 0.85));
+  const splineWeight =
+    n < 3
+      ? 0
+      : easing === 'smooth'
+        ? Math.max(0.85, rawSmoothing)
+        : easing === 'bounce'
+          ? rawSmoothing * 0.25
+          : easing === 'linear'
+            ? rawSmoothing * 0.65
+            : rawSmoothing;
+
+  const isLoop = Boolean(options?.loop);
+  let kfPrev = kfA;
+  let dt0 = 0;
+  if (idx > 0) {
+    kfPrev = sorted[idx - 1];
+    dt0 = Math.max(0.0001, kfA.t - kfPrev.t);
+  } else if (isLoop && n >= 3) {
+    kfPrev = sorted[n - 2];
+    dt0 = Math.max(0.02, sorted[n - 1].t - sorted[n - 2].t);
+  }
+
+  let kfNext = kfB;
+  let dt2 = 0;
+  if (idx + 1 < n - 1) {
+    kfNext = sorted[idx + 2];
+    dt2 = Math.max(0.0001, kfNext.t - kfB.t);
+  } else if (isLoop && n >= 3) {
+    kfNext = sorted[1];
+    dt2 = Math.max(0.02, sorted[1].t - sorted[0].t);
+  }
 
   let rot: [number, number, number] | undefined;
   if (kfA.rot || kfB.rot) {
@@ -1011,8 +1384,34 @@ function sampleTrackAtTime(keyframes: ScriptKeyframe[], t: number, easing: Scrip
     _qA.setFromEuler(_euler);
     _euler.set(THREE.MathUtils.degToRad(rB[0]), THREE.MathUtils.degToRad(rB[1]), THREE.MathUtils.degToRad(rB[2]), 'XYZ');
     _qB.setFromEuler(_euler);
-    _qA.slerp(_qB, alpha);
-    _euler.setFromQuaternion(_qA, 'XYZ');
+    _qTargetDiscrete(_qA, _qB, alpha, _q2);
+
+    if (splineWeight > 0.01) {
+      const rPrev = kfPrev.rot || rA;
+      const rNext = kfNext.rot || rB;
+      _euler.set(THREE.MathUtils.degToRad(rPrev[0]), THREE.MathUtils.degToRad(rPrev[1]), THREE.MathUtils.degToRad(rPrev[2]), 'XYZ');
+      _q0.setFromEuler(_euler);
+      _euler.set(THREE.MathUtils.degToRad(rNext[0]), THREE.MathUtils.degToRad(rNext[1]), THREE.MathUtils.degToRad(rNext[2]), 'XYZ');
+      _q3.setFromEuler(_euler);
+
+      // Hemisphere continuity across 4-point quaternion stencil
+      if (_q0.dot(_qA) < 0) _q0.set(-_q0.x, -_q0.y, -_q0.z, -_q0.w);
+      if (_qB.dot(_qA) < 0) _qB.set(-_qB.x, -_qB.y, -_qB.z, -_qB.w);
+      if (_q3.dot(_qB) < 0) _q3.set(-_q3.x, -_q3.y, -_q3.z, -_q3.w);
+
+      _qSpline.set(
+        evalHermite1D(_q0.x, _qA.x, _qB.x, _q3.x, dt0, h, dt2, u),
+        evalHermite1D(_q0.y, _qA.y, _qB.y, _q3.y, dt0, h, dt2, u),
+        evalHermite1D(_q0.z, _qA.z, _qB.z, _q3.z, dt0, h, dt2, u),
+        evalHermite1D(_q0.w, _qA.w, _qB.w, _q3.w, dt0, h, dt2, u),
+      );
+      if (_qSpline.lengthSq() > 1e-8) {
+        _qSpline.normalize();
+        _q2.slerp(_qSpline, splineWeight);
+      }
+    }
+
+    _euler.setFromQuaternion(_q2, 'XYZ');
     rot = [
       THREE.MathUtils.radToDeg(_euler.x),
       THREE.MathUtils.radToDeg(_euler.y),
@@ -1027,6 +1426,16 @@ function sampleTrackAtTime(keyframes: ScriptKeyframe[], t: number, easing: Scrip
     _vA.set(pA[0], pA[1], pA[2]);
     _vB.set(pB[0], pB[1], pB[2]);
     _vA.lerp(_vB, alpha);
+    if (splineWeight > 0.01) {
+      const pPrev = kfPrev.pos || pA;
+      const pNext = kfNext.pos || pB;
+      const sx = evalHermite1D(pPrev[0], pA[0], pB[0], pNext[0], dt0, h, dt2, u);
+      const sy = evalHermite1D(pPrev[1], pA[1], pB[1], pNext[1], dt0, h, dt2, u);
+      const sz = evalHermite1D(pPrev[2], pA[2], pB[2], pNext[2], dt0, h, dt2, u);
+      _vA.x = THREE.MathUtils.lerp(_vA.x, sx, splineWeight);
+      _vA.y = THREE.MathUtils.lerp(_vA.y, sy, splineWeight);
+      _vA.z = THREE.MathUtils.lerp(_vA.z, sz, splineWeight);
+    }
     pos = [_vA.x, _vA.y, _vA.z];
   }
 
@@ -1037,10 +1446,24 @@ function sampleTrackAtTime(keyframes: ScriptKeyframe[], t: number, easing: Scrip
     _sA.set(sA[0], sA[1], sA[2]);
     _sB.set(sB[0], sB[1], sB[2]);
     _sA.lerp(_sB, alpha);
+    if (splineWeight > 0.01) {
+      const sPrev = kfPrev.scale || sA;
+      const sNext = kfNext.scale || sB;
+      const sx = evalHermite1D(sPrev[0], sA[0], sB[0], sNext[0], dt0, h, dt2, u);
+      const sy = evalHermite1D(sPrev[1], sA[1], sB[1], sNext[1], dt0, h, dt2, u);
+      const sz = evalHermite1D(sPrev[2], sA[2], sB[2], sNext[2], dt0, h, dt2, u);
+      _sA.x = THREE.MathUtils.lerp(_sA.x, sx, splineWeight);
+      _sA.y = THREE.MathUtils.lerp(_sA.y, sy, splineWeight);
+      _sA.z = THREE.MathUtils.lerp(_sA.z, sz, splineWeight);
+    }
     scale = [_sA.x, _sA.y, _sA.z];
   }
 
   return {rot, pos, scale};
+}
+
+function _qTargetDiscrete(qA: THREE.Quaternion, qB: THREE.Quaternion, alpha: number, out: THREE.Quaternion) {
+  out.copy(qA).slerp(qB, alpha);
 }
 
 export function resolveRigNodeByTarget(
@@ -1109,16 +1532,159 @@ export function evaluateRigScriptAtTime(
   t: number,
   nodes: RigNodeEntry[],
   mappings: RigBoneMapping[],
+  smoothingOverride?: number,
 ) {
   resetRigToRestPose(nodes);
+  const sampleOpts: SampleTrackOptions = {
+    smoothing: smoothingOverride ?? script.smoothing ?? 0.85,
+    loop: script.loop,
+  };
   for (const track of script.tracks) {
     if (/^B\./i.test(track.target.trim())) continue;
     const node = resolveRigNodeByTarget(track.target, nodes, mappings);
     if (!node) continue;
-    const sampled = sampleTrackAtTime(track.keyframes, t, track.easing || 'easeInOut');
+    const sampled = sampleTrackAtTime(track.keyframes, t, track.easing || 'easeInOut', sampleOpts);
     if (!sampled) continue;
     applyTrackSampleToNode(node, sampled);
   }
+}
+
+export interface DuoEvalOptions {
+  rootA?: THREE.Object3D;
+  rootB?: THREE.Object3D | null;
+  defaultDuoDist?: number;
+  smoothing?: number;
+}
+
+export function applyScriptSceneLayoutAtTime(
+  script: RigAnimationScript,
+  t: number,
+  rootA?: THREE.Object3D,
+  rootB?: THREE.Object3D | null,
+  defaultDuoDist = 1.35,
+  smoothingOverride?: number,
+): number {
+  if (!rootA) return 0;
+
+  const sampleOpts: SampleTrackOptions = {
+    smoothing: smoothingOverride ?? script.smoothing ?? 0.85,
+    loop: script.loop,
+  };
+
+  let baseDist = script.layout?.dist ?? defaultDuoDist;
+  const distTrack = script.tracks.find((tr) => tr.target.trim().toLowerCase() === 'dist');
+  if (distTrack) {
+    const sampled = sampleTrackAtTime(distTrack.keyframes, t, distTrack.easing || 'easeInOut', sampleOpts);
+    if (sampled?.pos) {
+      baseDist = Math.max(0.25, Math.min(16, sampled.pos[0]));
+    } else if (sampled?.rot) {
+      baseDist = Math.max(0.25, Math.min(16, sampled.rot[0]));
+    }
+  }
+
+  const posA = new THREE.Vector3();
+  const posB = new THREE.Vector3();
+  let rotYA = 0;
+  let rotYB = 0;
+
+  if (rootB) {
+    if (script.layout?.actorA && script.layout?.actorB) {
+      posA.set(...script.layout.actorA.pos);
+      rotYA = THREE.MathUtils.degToRad(script.layout.actorA.rotYDeg ?? 90);
+      posB.set(...script.layout.actorB.pos);
+      rotYB = THREE.MathUtils.degToRad(script.layout.actorB.rotYDeg ?? -90);
+    } else if (script.layout?.actorA) {
+      posA.set(...script.layout.actorA.pos);
+      rotYA = THREE.MathUtils.degToRad(script.layout.actorA.rotYDeg ?? 0);
+      posB.set(posA.x + baseDist, posA.y, posA.z);
+      rotYB = -Math.PI / 2;
+    } else if (script.layout?.actorB) {
+      posB.set(...script.layout.actorB.pos);
+      rotYB = THREE.MathUtils.degToRad(script.layout.actorB.rotYDeg ?? -90);
+      posA.set(posB.x - baseDist, posB.y, posB.z);
+      rotYA = Math.PI / 2;
+    } else {
+      posA.set(-baseDist / 2, 0, 0);
+      rotYA = Math.PI / 2;
+      posB.set(baseDist / 2, 0, 0);
+      rotYB = -Math.PI / 2;
+    }
+
+    if (script.layout?.actorA?.face === 'B') {
+      rotYA = Math.atan2(posB.x - posA.x, posB.z - posA.z);
+    }
+    if (script.layout?.actorB?.face === 'A') {
+      rotYB = Math.atan2(posA.x - posB.x, posA.z - posB.z);
+    }
+  } else {
+    if (script.layout?.actorA) {
+      posA.set(...script.layout.actorA.pos);
+      rotYA = THREE.MathUtils.degToRad(script.layout.actorA.rotYDeg ?? 0);
+    } else {
+      posA.set(0, 0, 0);
+      rotYA = 0;
+    }
+  }
+
+  rootA.position.copy(posA);
+  rootA.rotation.set(0, rotYA, 0);
+  rootA.scale.set(1, 1, 1);
+
+  if (rootB) {
+    rootB.position.copy(posB);
+    rootB.rotation.set(0, rotYB, 0);
+    rootB.scale.set(1, 1, 1);
+  }
+
+  const rootTrackA = script.tracks.find((tr) => tr.target.trim().toLowerCase() === 'a.root');
+  if (rootTrackA) {
+    const sampled = sampleTrackAtTime(rootTrackA.keyframes, t, rootTrackA.easing || 'easeInOut', sampleOpts);
+    if (sampled?.pos) {
+      rootA.position.x += sampled.pos[0];
+      rootA.position.y += sampled.pos[1];
+      rootA.position.z += sampled.pos[2];
+    }
+    if (sampled?.rot) {
+      _euler.set(
+        THREE.MathUtils.degToRad(sampled.rot[0]),
+        THREE.MathUtils.degToRad(sampled.rot[1]),
+        THREE.MathUtils.degToRad(sampled.rot[2]),
+        'XYZ',
+      );
+      _deltaQuat.setFromEuler(_euler);
+      rootA.quaternion.multiply(_deltaQuat);
+    }
+    if (sampled?.scale) {
+      rootA.scale.set(sampled.scale[0], sampled.scale[1], sampled.scale[2]);
+    }
+  }
+
+  if (rootB) {
+    const rootTrackB = script.tracks.find((tr) => tr.target.trim().toLowerCase() === 'b.root');
+    if (rootTrackB) {
+      const sampled = sampleTrackAtTime(rootTrackB.keyframes, t, rootTrackB.easing || 'easeInOut', sampleOpts);
+      if (sampled?.pos) {
+        rootB.position.x += sampled.pos[0];
+        rootB.position.y += sampled.pos[1];
+        rootB.position.z += sampled.pos[2];
+      }
+      if (sampled?.rot) {
+        _euler.set(
+          THREE.MathUtils.degToRad(sampled.rot[0]),
+          THREE.MathUtils.degToRad(sampled.rot[1]),
+          THREE.MathUtils.degToRad(sampled.rot[2]),
+          'XYZ',
+        );
+        _deltaQuat.setFromEuler(_euler);
+        rootB.quaternion.multiply(_deltaQuat);
+      }
+      if (sampled?.scale) {
+        rootB.scale.set(sampled.scale[0], sampled.scale[1], sampled.scale[2]);
+      }
+    }
+  }
+
+  return rootB ? rootA.position.distanceTo(rootB.position) : 0;
 }
 
 export function evaluateDuoRigScriptAtTime(
@@ -1128,12 +1694,37 @@ export function evaluateDuoRigScriptAtTime(
   mappingsA: RigBoneMapping[],
   nodesB: RigNodeEntry[] | null,
   mappingsB: RigBoneMapping[] | null,
-) {
+  options?: DuoEvalOptions,
+): number {
+  const smoothing = options?.smoothing ?? script.smoothing ?? 0.85;
+  const sampleOpts: SampleTrackOptions = {
+    smoothing,
+    loop: script.loop,
+  };
+
+  let actorDistance = 0;
+  if (options?.rootA) {
+    actorDistance = applyScriptSceneLayoutAtTime(
+      script,
+      t,
+      options.rootA,
+      options.rootB ?? null,
+      options.defaultDuoDist ?? 1.35,
+      smoothing,
+    );
+  }
+
   resetRigToRestPose(nodesA);
   if (nodesB) resetRigToRestPose(nodesB);
 
+  const objectIds = new Set((script.objects || []).map((o) => o.id.toLowerCase()));
+
   for (const track of script.tracks) {
     const trimmed = track.target.trim();
+    const lower = trimmed.toLowerCase();
+    if (lower === 'dist' || lower === 'a.root' || lower === 'b.root' || objectIds.has(lower)) {
+      continue;
+    }
     const isB = /^B\./i.test(trimmed);
     const targetNodes = isB ? nodesB : nodesA;
     const targetMappings = isB ? mappingsB : mappingsA;
@@ -1141,10 +1732,15 @@ export function evaluateDuoRigScriptAtTime(
 
     const node = resolveRigNodeByTarget(trimmed, targetNodes, targetMappings);
     if (!node) continue;
-    const sampled = sampleTrackAtTime(track.keyframes, t, track.easing || 'easeInOut');
+    const sampled = sampleTrackAtTime(track.keyframes, t, track.easing || 'easeInOut', sampleOpts);
     if (!sampled) continue;
     applyTrackSampleToNode(node, sampled);
   }
+
+  if (options?.rootA) options.rootA.updateMatrixWorld(true);
+  if (options?.rootB) options.rootB.updateMatrixWorld(true);
+
+  return actorDistance;
 }
 
 // Extract relative Euler degrees [rx, ry, rz] and pos offset from current node transform
@@ -1170,7 +1766,7 @@ export function getRelativeNodeTransform(node: RigNodeEntry): {
 
 // --- GPU Particle System (Points with pre-allocated Float32Arrays & Procedural Sprite Texture) ---
 
-const MAX_PARTICLES = 1800;
+const MAX_PARTICLES = 3000;
 
 function createSoftParticleTexture(): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');

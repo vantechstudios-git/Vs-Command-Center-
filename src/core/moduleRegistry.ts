@@ -62,8 +62,16 @@ export const COMMAND_MODULES: CommandModuleDefinition[] = [
     id: '3d-studio',
     label: '3D Animation Studio',
     shortLabel: '3D Studio',
-    description: 'FBX/GLB/OBJ/DAE Rigs benennen, erklären, manuell/per KI-Script animieren, Shader & Partikel.',
+    description: 'FBX/GLB/OBJ/DAE Rigs benennen, erklären, manuell/per KI-Script animieren, Shader, Materialien & Partikel.',
     engineHint: 'Three.js WebGL2 + LLM Rig DSL',
+    supportedTargets: ['web-express', 'tauri-rust', 'electron-ipc'],
+  },
+  {
+    id: 'texture-generator',
+    label: 'Texture Generator',
+    shortLabel: 'Texturen',
+    description: 'Realistic bis Anime Texturen mit True Seamless (Oben/Unten & Seite), PNG/WebP Export & Lager.',
+    engineHint: '4D Torus Synthesis + Sharp Seamless',
     supportedTargets: ['web-express', 'tauri-rust', 'electron-ipc'],
   },
 ];

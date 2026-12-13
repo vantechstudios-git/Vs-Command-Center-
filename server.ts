@@ -13,8 +13,8 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {GoogleGenAI, Type, ThinkingLevel} from '@google/genai';
-import {createServer as createViteServer} from 'vite';
 import 'dotenv/config';
+import {generateProceduralTexture, processUploadedImageToTexture} from './server/textureEngine';
 
 const execFileAsync = promisify(execFile);
 const ytdl = new Ytdl();
@@ -260,9 +260,23 @@ const rigAnimationScriptResponseSchema = z.object({
     name: z.string().min(1).max(100),
     durationSec: z.coerce.number().min(0.4).max(30),
     loop: z.boolean(),
+    smoothing: z.coerce.number().min(0).max(1).optional(),
+    layout: z.object({
+      dist: z.coerce.number().min(0.25).max(16).optional(),
+      actorA: z.object({
+        pos: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]),
+        rotYDeg: z.coerce.number().optional(),
+        face: z.enum(['A', 'B']).optional(),
+      }).optional(),
+      actorB: z.object({
+        pos: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]),
+        rotYDeg: z.coerce.number().optional(),
+        face: z.enum(['A', 'B']).optional(),
+      }).optional(),
+    }).optional(),
     tracks: z.array(z.object({
       target: z.string().min(1).max(120),
-      easing: z.enum(['linear', 'easeIn', 'easeOut', 'easeInOut', 'bounce']).default('easeInOut'),
+      easing: z.enum(['linear', 'easeIn', 'easeOut', 'easeInOut', 'bounce', 'smooth']).default('smooth'),
       keyframes: z.array(z.object({
         t: z.coerce.number().min(0).max(30),
         rot: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]).optional(),
@@ -281,7 +295,98 @@ const rigAnimationScriptResponseSchema = z.object({
       gravity: z.coerce.number().min(-15).max(15).optional(),
       lifetime: z.coerce.number().min(0.2).max(6).optional(),
     })).max(40).default([]),
+    objects: z.array(z.object({
+      id: z.string().min(1).max(64),
+      shape: z.enum(['sphere', 'box', 'cylinder', 'cone', 'torus', 'icosahedron']).default('sphere'),
+      tStart: z.coerce.number().min(0).max(30),
+      tEnd: z.coerce.number().min(0.05).max(30),
+      anchor: z.string().min(1).max(120).default('world'),
+      offset: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]).optional(),
+      radius: z.coerce.number().min(0.01).max(8).default(0.25),
+      scaleStart: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]).optional(),
+      scaleEnd: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]).optional(),
+      opacityStart: z.coerce.number().min(0).max(1).optional(),
+      opacityEnd: z.coerce.number().min(0).max(1).optional(),
+      color: z.string().regex(/^#[0-9a-fA-F]{6}$/).default('#ffffff'),
+      colorEnd: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+      emissiveIntensity: z.coerce.number().min(0).max(5).optional(),
+      velocity: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]).optional(),
+      gravity: z.coerce.number().min(-30).max(30).optional(),
+      rotDeg: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]).optional(),
+      spinDegPerSec: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]).optional(),
+      wireframe: z.boolean().optional(),
+      additive: z.boolean().optional(),
+      count: z.coerce.number().int().min(1).max(60).optional(),
+      speed: z.coerce.number().min(0).max(40).optional(),
+      spreadDeg: z.coerce.number().min(0).max(180).optional(),
+    })).max(40).optional(),
+    swarms: z.array(z.object({
+      id: z.string().min(1).max(64),
+      shape: z.enum(['sphere', 'bullet', 'box', 'cone', 'icosahedron']).default('bullet'),
+      tStart: z.coerce.number().min(0).max(30),
+      tEnd: z.coerce.number().min(0.05).max(30),
+      from: z.string().min(1).max(120).default('@0,1.3,3.2'),
+      fromOffset: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]).optional(),
+      to: z.string().min(1).max(120).default('A'),
+      toOffset: z.tuple([z.coerce.number(), z.coerce.number(), z.coerce.number()]).optional(),
+      pattern: z.enum(['stream', 'burst', 'rain', 'ring']).default('stream'),
+      count: z.coerce.number().int().min(1).max(600).default(100),
+      speed: z.coerce.number().min(0.5).max(80).default(14),
+      radius: z.coerce.number().min(0.01).max(1.0).default(0.045),
+      spreadDeg: z.coerce.number().min(0).max(180).default(10),
+      gravity: z.coerce.number().min(-30).max(30).default(0.8),
+      hit: z.enum(['none', 'ricochet', 'shatter', 'both']).default('both'),
+      collide: z.enum(['none', 'ground', 'A', 'B', 'AB']).default('A'),
+      color: z.string().regex(/^#[0-9a-fA-F]{6}$/).default('#facc15'),
+      emissiveIntensity: z.coerce.number().min(0).max(5).optional(),
+      lifetime: z.coerce.number().min(0.2).max(12).default(2.2),
+      shardsPerHit: z.coerce.number().int().min(1).max(16).default(5),
+      restitution: z.coerce.number().min(0.1).max(0.95).default(0.62),
+    })).max(20).optional(),
   }),
+});
+
+const textureGenerateSchema = z.object({
+  prompt: z.string().trim().max(400).default(''),
+  style: z.enum(['realistic', 'stylized', 'cartoon', 'anime']).default('realistic'),
+  styleBlend: z.coerce.number().min(0).max(100).default(0),
+  pattern: z.enum([
+    'stone_brick',
+    'wood_planks',
+    'metal_scifi',
+    'fabric_weave',
+    'organic_scales',
+    'terrain_rock',
+    'energy_marble',
+    'abstract_noise',
+  ]).default('stone_brick'),
+  resolution: z.coerce.number().refine((v) => v === 512 || v === 1024 || v === 2048).default(1024),
+  seamless: z.boolean().default(true),
+  seed: z.coerce.number().int().min(1).max(999999).default(42),
+  scale: z.coerce.number().min(1).max(12).default(3),
+  detail: z.coerce.number().min(0).max(1).default(0.7),
+  primaryColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+  secondaryColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+  accentColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+  exportFormat: z.enum(['png', 'webp']).default('png'),
+  webpQuality: z.coerce.number().int().min(40).max(100).default(90),
+});
+
+const textureFromImageSchema = z.object({
+  style: z.enum(['realistic', 'stylized', 'cartoon', 'anime']).default('realistic'),
+  styleBlend: z.coerce.number().min(0).max(100).default(0),
+  resolution: z.coerce.number().refine((v) => v === 512 || v === 1024 || v === 2048).default(1024),
+  seamless: z.union([z.boolean(), z.string()]).transform((v) => v === true || v === 'true').default(true),
+  blendWidthPct: z.coerce.number().min(10).max(45).default(24),
+  exportFormat: z.enum(['png', 'webp']).default('png'),
+  webpQuality: z.coerce.number().int().min(40).max(100).default(90),
+});
+
+const textureExportSchema = z.object({
+  dataUrl: z.string().min(20).max(20_000_000),
+  format: z.enum(['png', 'webp']).default('png'),
+  webpQuality: z.coerce.number().int().min(40).max(100).default(90),
+  filename: z.string().trim().max(100).default('texture'),
 });
 
 function formatAssTimestamp(sec: number): string {
@@ -402,9 +507,22 @@ function getEditDimensions(
   }
 }
 
-async function startServer() {
+export interface StartServerOptions {
+  port?: number;
+  host?: string;
+  staticDir?: string;
+  forceStatic?: boolean;
+  runtimeTarget?: 'web-express' | 'electron-ipc';
+}
+
+export async function startServer(options: StartServerOptions = {}): Promise<{
+  port: number;
+  close: () => Promise<void>;
+}> {
   const app = express();
-  app.use(express.json({limit: '2mb'}));
+  app.use(express.json({limit: '18mb'}));
+
+  const runtimeTarget = options.runtimeTarget || 'web-express';
 
   const [hasFfmpeg, hasFfprobe] = await Promise.all([
     checkBinary('ffmpeg', ['-version']),
@@ -413,7 +531,7 @@ async function startServer() {
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
-      runtime: 'web-express',
+      runtime: runtimeTarget,
       ffmpeg: hasFfmpeg,
       ffprobe: hasFfprobe,
       sharp: true,
@@ -1381,18 +1499,33 @@ async function startServer() {
       )
       .join('\n');
 
-    const systemInstruction = `Du bist ein erfahrener 3D-Character-Animator und Technical Director.
+    const systemInstruction = `Du bist ein erfahrener 3D-Character-Animator und VFX Technical Director.
 Deine Aufgabe ist es, ein sauberes, direkt ausführbares VSA-Animationsscript (JSON) für ein 3D-Rig zu erzeugen.
 
-WICHTIGE REGELN FÜR DAS SCRIPT-FORMAT:
-1. Verwende in "tracks[].target" und "particles[].target" (sofern nicht "world") ausschließlich die exakten "semanticName"-Werte aus dem übergebenen Rig-Wörterbuch!
-2. "rot": [rx, ry, rz] sind RELATIVE Euler-Winkel in GRAD bezogen auf die Ruhepose (Rest Pose) des jeweiligen Knochens.
-   Beachte unbedingt die Achsen- und Bewegungshinweise aus der jeweiligen Knochen-"Erklärung".
-3. "pos": [dx, dy, dz] ist optional und nur für Wurzel-/Hüft-Verschiebung (z.B. Auf- und Abbewegung beim Laufen oder Springen) in Metern (typisch -0.5 bis +1.5).
-4. Wenn "loop": true ist, sollten Start-Keyframe (t = 0) und End-Keyframe (t = durationSec) möglichst nahtlos ineinander übergehen.
-5. Erzeuge natürliche, flüssige Bewegungen mit Sekundärbewegung (Hüfte, Wirbelsäule, Kopf, Gegenbewegung der Arme).
-6. Füge passende Partikel-Cues in "particles" hinzu, wenn Effekte wie Staub, Funken, Magie/Aura, Glut oder Aufprall zur Anfrage passen (sonst leeres Array []).
-7. Antworte ausschließlich mit dem strukturierten JSON gemäß Schema.`;
+WICHTIGE REGELN FÜR SZENE, KONTAKT-DISTANZEN & SCRIPT-FORMAT:
+1. FIGUREN-DIMENSIONEN & EXAKTE KONTAKT-ABSTÄNDE (DAMIT SCHLÄGE WIRKLICH TREFFEN!):
+   - Körpermaße: Höhe 1.80m | Schulter-Höhe 1.45m | Brustkorb-Front z=+0.11m (y≈1.38m) | Kopf-Zentrum y≈1.70m | Schultern bei x=±0.23m | Armlänge 0.61m | Beinlänge 0.92m.
+   - Bei zwei Figuren (Modell A links nach +X, Modell B rechts nach -X) bestimmt "layout.dist" bzw. Track "DIST" den exakten Zentrum-zu-Zentrum-Abstand:
+     * NICHT < 0.68m (sonst clippen die Körper ineinander)!
+     * Direkter Faust-Treffer (Brust/Kopf): 0.72 - 0.80m | Unterarm-Block: 0.96 - 1.04m | Faust-gegen-Faust Clash (gestreckt, Treffpunkt x=0): 1.38 - 1.44m | Tritt-Treffer: 0.78 - 0.90m | Kampf-Guard: 1.25 - 1.40m | Knockback: 1.55 - 2.20m | Kugelhagel: 2.60 - 3.80m.
+   - PRÄZISES ZIELEN AUF DIE MITTE (z=0) & TREFFERHÖHE:
+     * Vorbeuge-Summe (huefte+wirbelsaeule+brustkorb rot X) moderat halten (~+10..+18°, NICHT +45°); Brust-Treffer: oberarm rot X=-94..-102° | Kopf-Treffer: oberarm rot X=-116..-124°, unterarm rot X=-6°.
+     * Seitliche Zentrierung (Summe brustkorb rot Y + oberarm rot Z ≈ 20..26°): Rechter Schlag -> brustkorb rot Y=+14..+18° + rechter_oberarm rot Z=+8..+12° | Linker Schlag -> brustkorb rot Y=-14..-18° + linker_oberarm rot Z=-8..-12°.
+     * Rückstoß-Timing: Verteidiger steht beim Treffer-Keyframe noch aufrecht und schnellt erst ~0.16s danach zurück.
+   - Nutze für Kampf-Annäherung bevorzugt Track target="DIST" (mit keyframes [{t, pos:[meter,0,0]}]) und "A.root"/"B.root", sowie "huefte.pos" nur für Höhe (dy) statt großer Z-Verschiebung.
+2. BONE-TRACKS & SMOOTHING:
+   - Verwende in "tracks[].target" und "particles[].target" (sofern nicht "world", "DIST", "A.root", "B.root") ausschließlich die exakten "semanticName"-Werte aus dem Rig-Wörterbuch!
+   - "rot": [rx, ry, rz] sind RELATIVE Euler-Winkel in GRAD bezogen auf die Ruhepose.
+   - "pos": [dx, dy, dz] ist optional für Wurzel-/Hüft-Verschiebung in Metern.
+   - Wenn eine Figur beim Kugelhagel unerschütterlich stehen bleiben soll ("nicht mal zucken"), lasse ihre Bone-Tracks weg oder halte sie konstant (0,0,0).
+   - Nutze "smoothing": 0.85 (0..1) und "easing": "smooth" für flüssige C1-Catmull-Rom-Sequenzen statt abgehackter Einzel-Keyframes.
+3. TEMPORÄRE 3D-OBJEKTE ("objects"):
+   - Für Explosionen aus Sphären, Schockwellen-Ringe (shape="torus"), Energiekugeln oder Cluster (count=12..30, speed=2..5, scaleStart/scaleEnd, opacityStart=1, opacityEnd=0, additive=true, emissiveIntensity=1.5..3).
+4. MASSEN-OBJEKTE & KOLLISION ("swarms"):
+   - Für Kugelhagel, Geschosssalven oder Splitterregen bis 600 Objekte gleichzeitig!
+   - Beispiel Kugelhagel auf Modell A: shape="bullet" oder "sphere", from="@0,1.3,3.5", to="A", pattern="stream", count=180..300, speed=14..20, radius=0.04..0.07, spreadDeg=10..14, hit="both" (prallt mit Funken ab UND zerschellt in 3D-Splitter!), collide="A", shardsPerHit=5..8.
+5. Wenn "loop": true ist, sollten Start- und End-Keyframe möglichst nahtlos ineinander übergehen.
+6. Antworte ausschließlich mit dem strukturierten JSON gemäß Schema.`;
 
     const userPrompt = [
       `Modell: ${modelLabel}`,
@@ -1419,7 +1552,7 @@ WICHTIGE REGELN FÜR DAS SCRIPT-FORMAT:
             properties: {
               notes: {
                 type: Type.STRING,
-                description: 'Kurze deutsche Erklärung der erzeugten Animation und genutzten Rig-Teile.',
+                description: 'Kurze deutsche Erklärung der erzeugten Animation, Positionierung und Effekte.',
               },
               script: {
                 type: Type.OBJECT,
@@ -1427,6 +1560,31 @@ WICHTIGE REGELN FÜR DAS SCRIPT-FORMAT:
                   name: {type: Type.STRING},
                   durationSec: {type: Type.NUMBER},
                   loop: {type: Type.BOOLEAN},
+                  smoothing: {type: Type.NUMBER},
+                  layout: {
+                    type: Type.OBJECT,
+                    properties: {
+                      dist: {type: Type.NUMBER},
+                      actorA: {
+                        type: Type.OBJECT,
+                        properties: {
+                          pos: {type: Type.ARRAY, items: {type: Type.NUMBER}},
+                          rotYDeg: {type: Type.NUMBER},
+                          face: {type: Type.STRING},
+                        },
+                        required: ['pos'],
+                      },
+                      actorB: {
+                        type: Type.OBJECT,
+                        properties: {
+                          pos: {type: Type.ARRAY, items: {type: Type.NUMBER}},
+                          rotYDeg: {type: Type.NUMBER},
+                          face: {type: Type.STRING},
+                        },
+                        required: ['pos'],
+                      },
+                    },
+                  },
                   tracks: {
                     type: Type.ARRAY,
                     items: {
@@ -1440,18 +1598,9 @@ WICHTIGE REGELN FÜR DAS SCRIPT-FORMAT:
                             type: Type.OBJECT,
                             properties: {
                               t: {type: Type.NUMBER},
-                              rot: {
-                                type: Type.ARRAY,
-                                items: {type: Type.NUMBER},
-                              },
-                              pos: {
-                                type: Type.ARRAY,
-                                items: {type: Type.NUMBER},
-                              },
-                              scale: {
-                                type: Type.ARRAY,
-                                items: {type: Type.NUMBER},
-                              },
+                              rot: {type: Type.ARRAY, items: {type: Type.NUMBER}},
+                              pos: {type: Type.ARRAY, items: {type: Type.NUMBER}},
+                              scale: {type: Type.ARRAY, items: {type: Type.NUMBER}},
                             },
                             required: ['t'],
                           },
@@ -1474,6 +1623,62 @@ WICHTIGE REGELN FÜR DAS SCRIPT-FORMAT:
                       required: ['t', 'target', 'preset', 'count', 'color'],
                     },
                   },
+                  objects: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        id: {type: Type.STRING},
+                        shape: {type: Type.STRING},
+                        tStart: {type: Type.NUMBER},
+                        tEnd: {type: Type.NUMBER},
+                        anchor: {type: Type.STRING},
+                        offset: {type: Type.ARRAY, items: {type: Type.NUMBER}},
+                        radius: {type: Type.NUMBER},
+                        scaleStart: {type: Type.ARRAY, items: {type: Type.NUMBER}},
+                        scaleEnd: {type: Type.ARRAY, items: {type: Type.NUMBER}},
+                        opacityStart: {type: Type.NUMBER},
+                        opacityEnd: {type: Type.NUMBER},
+                        color: {type: Type.STRING},
+                        colorEnd: {type: Type.STRING},
+                        emissiveIntensity: {type: Type.NUMBER},
+                        gravity: {type: Type.NUMBER},
+                        rotDeg: {type: Type.ARRAY, items: {type: Type.NUMBER}},
+                        additive: {type: Type.BOOLEAN},
+                        count: {type: Type.INTEGER},
+                        speed: {type: Type.NUMBER},
+                        spreadDeg: {type: Type.NUMBER},
+                      },
+                      required: ['id', 'shape', 'tStart', 'tEnd', 'anchor', 'radius', 'color'],
+                    },
+                  },
+                  swarms: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        id: {type: Type.STRING},
+                        shape: {type: Type.STRING},
+                        tStart: {type: Type.NUMBER},
+                        tEnd: {type: Type.NUMBER},
+                        from: {type: Type.STRING},
+                        to: {type: Type.STRING},
+                        pattern: {type: Type.STRING},
+                        count: {type: Type.INTEGER},
+                        speed: {type: Type.NUMBER},
+                        radius: {type: Type.NUMBER},
+                        spreadDeg: {type: Type.NUMBER},
+                        gravity: {type: Type.NUMBER},
+                        hit: {type: Type.STRING},
+                        collide: {type: Type.STRING},
+                        color: {type: Type.STRING},
+                        emissiveIntensity: {type: Type.NUMBER},
+                        lifetime: {type: Type.NUMBER},
+                        shardsPerHit: {type: Type.INTEGER},
+                      },
+                      required: ['id', 'shape', 'tStart', 'tEnd', 'from', 'to', 'pattern', 'count', 'speed', 'radius', 'hit', 'collide', 'color'],
+                    },
+                  },
                 },
                 required: ['name', 'durationSec', 'loop', 'tracks', 'particles'],
               },
@@ -1492,9 +1697,9 @@ WICHTIGE REGELN FÜR DAS SCRIPT-FORMAT:
         .filter((tr): tr is Record<string, unknown> => Boolean(tr && typeof tr === 'object'))
         .map((tr) => ({
           target: String(tr.target || ''),
-          easing: ['linear', 'easeIn', 'easeOut', 'easeInOut', 'bounce'].includes(String(tr.easing))
+          easing: ['linear', 'easeIn', 'easeOut', 'easeInOut', 'bounce', 'smooth'].includes(String(tr.easing))
             ? String(tr.easing)
-            : 'easeInOut',
+            : 'smooth',
           keyframes: (Array.isArray(tr.keyframes) ? tr.keyframes : [])
             .filter((kf): kf is Record<string, unknown> => Boolean(kf && typeof kf === 'object'))
             .map((kf) => ({
@@ -1526,14 +1731,124 @@ WICHTIGE REGELN FÜR DAS SCRIPT-FORMAT:
           color: /^#[0-9a-fA-F]{6}$/.test(String(p.color || '')) ? String(p.color) : '#ffffff',
         }));
 
+      const rawLayout = rawScript.layout && typeof rawScript.layout === 'object'
+        ? (rawScript.layout as Record<string, unknown>)
+        : null;
+      const sanitizeActorPlacement = (raw: unknown) => {
+        if (!raw || typeof raw !== 'object') return undefined;
+        const r = raw as Record<string, unknown>;
+        if (!Array.isArray(r.pos) || r.pos.length < 3) return undefined;
+        const faceRaw = String(r.face || '').toUpperCase();
+        return {
+          pos: [Number(r.pos[0]) || 0, Number(r.pos[1]) || 0, Number(r.pos[2]) || 0] as [number, number, number],
+          ...(r.rotYDeg !== undefined && Number.isFinite(Number(r.rotYDeg)) ? {rotYDeg: Number(r.rotYDeg)} : {}),
+          ...(faceRaw === 'A' || faceRaw === 'B' ? {face: faceRaw as 'A' | 'B'} : {}),
+        };
+      };
+      const sanitizedLayout = rawLayout
+        ? {
+            ...(rawLayout.dist !== undefined && Number.isFinite(Number(rawLayout.dist))
+              ? {dist: Math.max(0.25, Math.min(16, Number(rawLayout.dist)))}
+              : {}),
+            ...(sanitizeActorPlacement(rawLayout.actorA) ? {actorA: sanitizeActorPlacement(rawLayout.actorA)} : {}),
+            ...(sanitizeActorPlacement(rawLayout.actorB) ? {actorB: sanitizeActorPlacement(rawLayout.actorB)} : {}),
+          }
+        : undefined;
+
+      const rawObjects = Array.isArray(rawScript.objects) ? rawScript.objects : [];
+      const sanitizedObjects = rawObjects
+        .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === 'object'))
+        .map((o, idx) => {
+          const t0 = Math.max(0, Math.min(29.8, Number(o.tStart ?? 0)));
+          const t1 = Math.max(t0 + 0.05, Math.min(30, Number(o.tEnd ?? t0 + 1)));
+          const toNum3 = (val: unknown): [number, number, number] | undefined =>
+            Array.isArray(val) && val.length >= 3
+              ? [Number(val[0]) || 0, Number(val[1]) || 0, Number(val[2]) || 0]
+              : undefined;
+          const shapeStr = String(o.shape || 'sphere').toLowerCase();
+          return {
+            id: String(o.id || `obj_${idx + 1}`).slice(0, 64),
+            shape: ['sphere', 'box', 'cylinder', 'cone', 'torus', 'icosahedron'].includes(shapeStr)
+              ? shapeStr
+              : 'sphere',
+            tStart: t0,
+            tEnd: t1,
+            anchor: String(o.anchor || 'world').slice(0, 120),
+            ...(toNum3(o.offset) ? {offset: toNum3(o.offset)} : {}),
+            radius: Math.max(0.01, Math.min(8, Number(o.radius ?? 0.25))),
+            ...(toNum3(o.scaleStart) ? {scaleStart: toNum3(o.scaleStart)} : {}),
+            ...(toNum3(o.scaleEnd) ? {scaleEnd: toNum3(o.scaleEnd)} : {}),
+            ...(o.opacityStart !== undefined ? {opacityStart: Math.max(0, Math.min(1, Number(o.opacityStart)))} : {}),
+            ...(o.opacityEnd !== undefined ? {opacityEnd: Math.max(0, Math.min(1, Number(o.opacityEnd)))} : {}),
+            color: /^#[0-9a-fA-F]{6}$/.test(String(o.color || '')) ? String(o.color) : '#ffffff',
+            ...( /^#[0-9a-fA-F]{6}$/.test(String(o.colorEnd || '')) ? {colorEnd: String(o.colorEnd)} : {}),
+            ...(o.emissiveIntensity !== undefined
+              ? {emissiveIntensity: Math.max(0, Math.min(5, Number(o.emissiveIntensity)))}
+              : {}),
+            ...(o.gravity !== undefined ? {gravity: Math.max(-30, Math.min(30, Number(o.gravity)))} : {}),
+            ...(toNum3(o.rotDeg) ? {rotDeg: toNum3(o.rotDeg)} : {}),
+            ...(typeof o.additive === 'boolean' ? {additive: o.additive} : {}),
+            ...(o.count !== undefined ? {count: Math.max(1, Math.min(60, Math.round(Number(o.count) || 1)))} : {}),
+            ...(o.speed !== undefined ? {speed: Math.max(0, Math.min(40, Number(o.speed)))} : {}),
+            ...(o.spreadDeg !== undefined ? {spreadDeg: Math.max(0, Math.min(180, Number(o.spreadDeg)))} : {}),
+          };
+        });
+
+      const rawSwarms = Array.isArray(rawScript.swarms) ? rawScript.swarms : [];
+      const sanitizedSwarms = rawSwarms
+        .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+        .map((s, idx) => {
+          const t0 = Math.max(0, Math.min(29.8, Number(s.tStart ?? 0)));
+          const t1 = Math.max(t0 + 0.05, Math.min(30, Number(s.tEnd ?? t0 + 2)));
+          const shapeStr = String(s.shape || 'bullet').toLowerCase();
+          const patStr = String(s.pattern || 'stream').toLowerCase();
+          const hitStr = String(s.hit || 'both').toLowerCase();
+          const colTarget = String(s.collide || 'A').toUpperCase();
+          return {
+            id: String(s.id || `swarm_${idx + 1}`).slice(0, 64),
+            shape: ['sphere', 'bullet', 'box', 'cone', 'icosahedron'].includes(shapeStr) ? shapeStr : 'bullet',
+            tStart: t0,
+            tEnd: t1,
+            from: String(s.from || '@0,1.3,3.2').slice(0, 120),
+            to: String(s.to || 'A').slice(0, 120),
+            pattern: ['stream', 'burst', 'rain', 'ring'].includes(patStr) ? patStr : 'stream',
+            count: Math.max(1, Math.min(600, Math.round(Number(s.count ?? 120)))),
+            speed: Math.max(0.5, Math.min(80, Number(s.speed ?? 14))),
+            radius: Math.max(0.01, Math.min(1, Number(s.radius ?? 0.045))),
+            spreadDeg: Math.max(0, Math.min(180, Number(s.spreadDeg ?? 10))),
+            gravity: Math.max(-30, Math.min(30, Number(s.gravity ?? 0.8))),
+            hit: ['none', 'ricochet', 'shatter', 'both'].includes(hitStr) ? hitStr : 'both',
+            collide: ['NONE', 'GROUND', 'A', 'B', 'AB'].includes(colTarget)
+              ? colTarget === 'GROUND'
+                ? 'ground'
+                : colTarget === 'NONE'
+                  ? 'none'
+                  : colTarget
+              : 'A',
+            color: /^#[0-9a-fA-F]{6}$/.test(String(s.color || '')) ? String(s.color) : '#facc15',
+            ...(s.emissiveIntensity !== undefined
+              ? {emissiveIntensity: Math.max(0, Math.min(5, Number(s.emissiveIntensity)))}
+              : {}),
+            lifetime: Math.max(0.2, Math.min(12, Number(s.lifetime ?? 2.2))),
+            shardsPerHit: Math.max(1, Math.min(16, Math.round(Number(s.shardsPerHit ?? 5)))),
+            restitution: Math.max(0.1, Math.min(0.95, Number(s.restitution ?? 0.62))),
+          };
+        });
+
       const validated = rigAnimationScriptResponseSchema.parse({
         notes: typeof decoded.notes === 'string' ? decoded.notes : 'KI-Animationsscript generiert.',
         script: {
           name: String(rawScript.name || prompt.slice(0, 48) || 'KI Animation'),
           durationSec: Math.max(0.4, Math.min(30, Number(rawScript.durationSec || durationSec))),
           loop: typeof rawScript.loop === 'boolean' ? rawScript.loop : loop,
+          ...(rawScript.smoothing !== undefined && Number.isFinite(Number(rawScript.smoothing))
+            ? {smoothing: Math.max(0, Math.min(1, Number(rawScript.smoothing)))}
+            : {smoothing: 0.85}),
+          ...(sanitizedLayout && Object.keys(sanitizedLayout).length > 0 ? {layout: sanitizedLayout} : {}),
           tracks: sanitizedTracks,
           particles: sanitizedParticles,
+          ...(sanitizedObjects.length > 0 ? {objects: sanitizedObjects} : {}),
+          ...(sanitizedSwarms.length > 0 ? {swarms: sanitizedSwarms} : {}),
         },
       });
 
@@ -1544,19 +1859,126 @@ WICHTIGE REGELN FÜR DAS SCRIPT-FORMAT:
     }
   });
 
+  // 9. Texture Generator (Procedural PBR / Stylized / Cartoon / Anime + True H+V Seamless + PNG/WebP)
+  app.post('/api/texture/generate', async (req: Request, res: Response) => {
+    const parsed = textureGenerateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({error: 'Ungültige Textur-Parameter.'});
+      return;
+    }
+
+    const opts = parsed.data;
+    try {
+      const result = await generateProceduralTexture({
+        ...opts,
+        resolution: opts.resolution as 512 | 1024 | 2048,
+      });
+      res.json({
+        albedoDataUrl: `data:${result.albedoMime};base64,${result.albedoBuffer.toString('base64')}`,
+        bumpDataUrl: `data:image/png;base64,${result.bumpPngBuffer.toString('base64')}`,
+        roughnessDataUrl: `data:image/png;base64,${result.roughnessPngBuffer.toString('base64')}`,
+        width: result.width,
+        height: result.height,
+        format: opts.exportFormat,
+        seamless: opts.seamless,
+        style: opts.style,
+        resolvedColors: result.resolvedColors,
+      });
+    } catch (err) {
+      res.status(500).json({error: err instanceof Error ? err.message : 'Textur-Synthese fehlgeschlagen.'});
+    }
+  });
+
+  // 10. Image-to-Seamless Texture Processor (4-Quadrant Toroidal Blending + Style Quantization)
+  app.post('/api/texture/from-image', upload.single('file'), async (req: Request, res: Response) => {
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({error: 'Bitte ein Ausgangsbild hochladen.'});
+      return;
+    }
+
+    const parsed = textureFromImageSchema.safeParse(req.body);
+    if (!parsed.success) {
+      await safeUnlink(file.path);
+      res.status(400).json({error: 'Ungültige Seamless-Optionen.'});
+      return;
+    }
+
+    const opts = parsed.data;
+    try {
+      const inputBuffer = await fsp.readFile(file.path);
+      const result = await processUploadedImageToTexture(inputBuffer, {
+        ...opts,
+        resolution: opts.resolution as 512 | 1024 | 2048,
+      });
+      res.json({
+        albedoDataUrl: `data:${result.albedoMime};base64,${result.albedoBuffer.toString('base64')}`,
+        bumpDataUrl: `data:image/png;base64,${result.bumpPngBuffer.toString('base64')}`,
+        roughnessDataUrl: `data:image/png;base64,${result.roughnessPngBuffer.toString('base64')}`,
+        width: result.width,
+        height: result.height,
+        format: opts.exportFormat,
+        seamless: opts.seamless,
+        style: opts.style,
+        resolvedColors: result.resolvedColors,
+      });
+    } catch (err) {
+      res.status(500).json({error: err instanceof Error ? err.message : 'Bildverarbeitung fehlgeschlagen.'});
+    } finally {
+      await safeUnlink(file.path);
+    }
+  });
+
+  // 11. Texture Format Export (PNG / WebP Download via Sharp)
+  app.post('/api/texture/export', async (req: Request, res: Response) => {
+    const parsed = textureExportSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({error: 'Ungültige Export-Daten.'});
+      return;
+    }
+
+    const {dataUrl, format, webpQuality, filename} = parsed.data;
+    const match = dataUrl.match(/^data:image\/[a-zA-Z0-9+.-]+;base64,(.+)$/);
+    if (!match) {
+      res.status(400).json({error: 'Ungültiges Bildformat für Export.'});
+      return;
+    }
+
+    try {
+      const srcBuf = Buffer.from(match[1], 'base64');
+      const pipeline = sharp(srcBuf);
+      const outBuf =
+        format === 'webp'
+          ? await pipeline.webp({quality: webpQuality}).toBuffer()
+          : await pipeline.png({compressionLevel: 9}).toBuffer();
+
+      const outName = sanitizeDownloadFilename(filename, format);
+      res.setHeader('Content-Type', format === 'webp' ? 'image/webp' : 'image/png');
+      res.setHeader('X-Output-Size', String(outBuf.length));
+      res.setHeader('Content-Disposition', `attachment; filename="${outName}"`);
+      res.send(outBuf);
+    } catch (err) {
+      res.status(500).json({error: err instanceof Error ? err.message : 'Textur-Export fehlgeschlagen.'});
+    }
+  });
+
   // Error handler for multer & unexpected errors
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     const message = err instanceof Error ? err.message : 'Interner Serverfehler.';
     res.status(500).json({error: message});
   });
 
+  const staticDir = options.staticDir || path.resolve('dist');
   const isProd = process.env.NODE_ENV === 'production';
-  if (isProd && fs.existsSync(path.resolve('dist'))) {
-    app.use(express.static(path.resolve('dist')));
+  const useStatic = Boolean(options.forceStatic) || (isProd && fs.existsSync(staticDir));
+
+  if (useStatic && fs.existsSync(staticDir)) {
+    app.use(express.static(staticDir));
     app.get('*', (_req, res) => {
-      res.sendFile(path.resolve('dist/index.html'));
+      res.sendFile(path.join(staticDir, 'index.html'));
     });
   } else {
+    const {createServer: createViteServer} = await import('vite');
     const vite = await createViteServer({
       server: {middlewareMode: true},
       appType: 'spa',
@@ -1564,13 +1986,29 @@ WICHTIGE REGELN FÜR DAS SCRIPT-FORMAT:
     app.use(vite.middlewares);
   }
 
-  const port = Number(process.env.PORT || 3000);
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`VS Command Center listening on http://0.0.0.0:${port}`);
+  const requestedPort = options.port ?? Number(process.env.PORT || 3000);
+  const host = options.host || '0.0.0.0';
+
+  const server = await new Promise<import('node:http').Server>((resolve) => {
+    const srv = app.listen(requestedPort, host, () => resolve(srv));
   });
+
+  const addr = server.address();
+  const boundPort = typeof addr === 'object' && addr ? addr.port : requestedPort;
+  console.log(`VS Command Center listening on http://${host}:${boundPort}`);
+
+  return {
+    port: boundPort,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      }),
+  };
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+if (process.env.VS_EMBEDDED_SERVER !== '1') {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}

@@ -1,15 +1,20 @@
 {
-  "name": "react-example",
+  "name": "vs-command-center",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
+  "main": "dist-electron/main.cjs",
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node server.ts",
     "build": "vite build",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "clean": "rm -rf dist dist-electron release server.js",
+    "lint": "tsc --noEmit",
+    "electron:build-main": "esbuild electron/main.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/main.cjs && esbuild electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/preload.cjs && esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-electron/server.mjs",
+    "electron:dev": "node electron/dev.mjs",
+    "electron:pack": "npm run build && npm run electron:build-main && electron-builder --dir",
+    "electron:dist": "npm run build && npm run electron:build-main && electron-builder"
   },
   "dependencies": {
     "@distube/ytdl-core": "^5.2.3",
