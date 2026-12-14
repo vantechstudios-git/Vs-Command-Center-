@@ -77,6 +77,7 @@ import {
   listLagerTextures,
   subscribe3DTextureTransfer,
 } from '../utils/textureLager';
+import {TaskProgressBar} from '../components/TaskProgressBar';
 import {triggerBlobDownload} from '../utils/formatters';
 
 type StudioTab = 'rig' | 'ai-script' | 'manual' | 'particles' | 'materials';
@@ -1399,6 +1400,14 @@ export function ThreeDStudioTab() {
           </span>
         </div>
       </div>
+
+      {modelLoading && (
+        <TaskProgressBar
+          indeterminate
+          compact
+          label="Lade & parse 3D-Modell (Mesh, Bones & Texturen)…"
+        />
+      )}
 
       {modelError && (
         <div className="flex items-center gap-2 rounded-lg border border-red-300 bg-red-50/50 px-4 py-2.5 text-xs text-red-700 dark:border-red-900 dark:bg-red-950/30 dark:text-red-300">

@@ -183,7 +183,8 @@ export function ElectronExportModal({
             FFmpeg: {capabilities ? (capabilities.ffmpeg ? 'Aktiv' : 'Fehlt') : 'Prüfe'} · FFprobe:{' '}
             {capabilities ? (capabilities.ffprobe ? 'Aktiv' : 'Fehlt') : 'Prüfe'} · Sharp:{' '}
             {capabilities ? (capabilities.sharp ? 'Aktiv' : 'Fehlt') : 'Prüfe'} · yt-dlp:{' '}
-            {capabilities ? (capabilities.ytDlp ? 'Aktiv' : 'Fallback') : 'Prüfe'}
+            {capabilities ? (capabilities.ytDlp ? 'Aktiv' : 'Fallback') : 'Prüfe'} · GPU:{' '}
+            {capabilities?.gpu ? capabilities.gpu.activeLabel : 'Prüfe'}
           </span>
           <button
             type="button"

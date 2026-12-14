@@ -38,6 +38,8 @@ import {
   Wand2,
 } from 'lucide-react';
 import {FileDropzone} from '../components/FileDropzone';
+import {GpuEncoderSelect} from '../components/GpuEncoderSelect';
+import {TaskProgressBar} from '../components/TaskProgressBar';
 import {commandAdapter} from '../core/runtimeAdapter';
 import type {
   ClipMotionAnimation,
@@ -46,14 +48,16 @@ import type {
   EditorPopupSpec,
   EditorSubtitleSpec,
   EditorTrackSpec,
+  GpuPreference,
   PopupAnimation,
+  TransferProgress,
   TransitionType,
   VideoAspectRatio,
   VideoEditFilterSettings,
   VideoFilterPreset,
   VideoFitMode,
 } from '../shared/types';
-import {formatBytes, formatTimecode, triggerBlobDownload} from '../utils/formatters';
+import {formatBytes, formatTimecode, triggerBlobDownload, triggerResultDownload} from '../utils/formatters';
 
 interface MediaAsset {
   kind: 'video' | 'audio';
@@ -331,8 +335,10 @@ export function VideoEditorTab() {
 
   const [aspectRatio, setAspectRatio] = useState<VideoAspectRatio>('16:9');
   const [fitMode, setFitMode] = useState<VideoFitMode>('cover');
-  const [qualityTier, setQualityTier] = useState<'720p' | '1080p'>('720p');
+  const [qualityTier, setQualityTier] = useState<'720p' | '1080p' | '2160p'>('720p');
   const [fps, setFps] = useState<24 | 30 | 60>(30);
+  const [codec, setCodec] = useState<'h264' | 'h265'>('h264');
+  const [gpuPreference, setGpuPreference] = useState<GpuPreference>('auto');
   const [filter, setFilter] = useState<VideoEditFilterSettings>({
     preset: 'none',
     brightness: 0,
@@ -356,7 +362,11 @@ export function VideoEditorTab() {
   const [pxPerSec, setPxPerSec] = useState(64);
   const [snapping, setSnapping] = useState(true);
   const [exporting, setExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState<TransferProgress | null>(null);
+  const [importProgress, setImportProgress] = useState<TransferProgress | null>(null);
   const [exportStatus, setExportStatus] = useState<{ok: boolean; msg: string} | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
+  const activeJobIdRef = useRef<string | undefined>(undefined);
   const [contextMenu, setContextMenu] = useState<ClipContextMenu | null>(null);
   const [undoStack, setUndoStack] = useState<EditorSnapshot[]>([]);
 
@@ -412,6 +422,18 @@ export function VideoEditorTab() {
   const playingRef = useRef(false);
   const lastRafRef = useRef<number | null>(null);
   const lastFrameTimeRef = useRef<number>(0);
+  const lastSeekTimeRef = useRef<Record<string, number>>({});
+  const lastGoodFrameRef = useRef<
+    Record<string, {canvas: HTMLCanvasElement; src: string; w: number; h: number; capturedAt: number}>
+  >({});
+  const videoRefCallbacksRef = useRef<Record<string, (el: HTMLVideoElement | null) => void>>({});
+  const audioRefCallbacksRef = useRef<Record<string, (el: HTMLAudioElement | null) => void>>({});
+  const playheadLineElRef = useRef<HTMLDivElement>(null);
+  const playheadTimeElRef = useRef<HTMLDivElement>(null);
+  const lastUiPlayheadSyncRef = useRef(0);
+  const lastMasterClockRef = useRef<{key: string; mediaTime: number; lastAdvancePerf: number} | null>(null);
+  const pxPerSecRef = useRef(pxPerSec);
+  const totalDurationRef = useRef(0);
 
   assetsRef.current = assets;
   tracksRef.current = tracks;
@@ -420,7 +442,10 @@ export function VideoEditorTab() {
   subtitlesRef.current = subtitles;
   popupsRef.current = popups;
   selectedItemsRef.current = selectedItems;
-  playheadRef.current = playhead;
+  pxPerSecRef.current = pxPerSec;
+  if (!playingRef.current) {
+    playheadRef.current = playhead;
+  }
   playingRef.current = playing;
 
   const selectedKeySet = useMemo(() => {
@@ -490,6 +515,41 @@ export function VideoEditorTab() {
     return maxEnd;
   }, [clips, audioClips, subtitles, popups]);
 
+  totalDurationRef.current = totalDuration;
+
+  const getVideoRefCallback = useCallback((clipId: string) => {
+    let cb = videoRefCallbacksRef.current[clipId];
+    if (!cb) {
+      cb = (el: HTMLVideoElement | null) => {
+        if (el) {
+          mediaRefs.current[clipId] = el;
+        } else {
+          delete mediaRefs.current[clipId];
+          delete lastGoodFrameRef.current[clipId];
+          delete lastSeekTimeRef.current[`v:${clipId}`];
+        }
+      };
+      videoRefCallbacksRef.current[clipId] = cb;
+    }
+    return cb;
+  }, []);
+
+  const getAudioRefCallback = useCallback((audioId: string) => {
+    let cb = audioRefCallbacksRef.current[audioId];
+    if (!cb) {
+      cb = (el: HTMLAudioElement | null) => {
+        if (el) {
+          audioClipRefs.current[audioId] = el;
+        } else {
+          delete audioClipRefs.current[audioId];
+          delete lastSeekTimeRef.current[`a:${audioId}`];
+        }
+      };
+      audioRefCallbacksRef.current[audioId] = cb;
+    }
+    return cb;
+  }, []);
+
   const timelineAxisSeconds = Math.max(10, Math.ceil(totalDuration + 2));
 
   useEffect(() => {
@@ -502,22 +562,32 @@ export function VideoEditorTab() {
   const addVideoFiles = async (files: File[], targetTrackId?: string) => {
     const loadedAssets: MediaAsset[] = [];
 
-    for (const file of files) {
-      const url = URL.createObjectURL(file);
-      const meta = await new Promise<{dur: number; w: number; h: number}>((resolve) => {
-        const v = document.createElement('video');
-        v.preload = 'metadata';
-        v.onloadedmetadata = () => {
-          resolve({
-            dur: Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 4,
-            w: v.videoWidth || 1280,
-            h: v.videoHeight || 720,
-          });
-        };
-        v.onerror = () => resolve({dur: 4, w: 1280, h: 720});
-        v.src = url;
-      });
-      loadedAssets.push({kind: 'video', file, url, durationSec: meta.dur, width: meta.w, height: meta.h});
+    try {
+      for (let idx = 0; idx < files.length; idx++) {
+        const file = files[idx];
+        setImportProgress({
+          phase: 'processing',
+          pct: Math.round(((idx + 0.5) / Math.max(1, files.length)) * 100),
+          label: `Lade Videoclip ${idx + 1}/${files.length}: ${file.name}…`,
+        });
+        const url = URL.createObjectURL(file);
+        const meta = await new Promise<{dur: number; w: number; h: number}>((resolve) => {
+          const v = document.createElement('video');
+          v.preload = 'metadata';
+          v.onloadedmetadata = () => {
+            resolve({
+              dur: Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 4,
+              w: v.videoWidth || 1280,
+              h: v.videoHeight || 720,
+            });
+          };
+          v.onerror = () => resolve({dur: 4, w: 1280, h: 720});
+          v.src = url;
+        });
+        loadedAssets.push({kind: 'video', file, url, durationSec: meta.dur, width: meta.w, height: meta.h});
+      }
+    } finally {
+      setImportProgress(null);
     }
 
     const startIndex = assetsRef.current.length;
@@ -571,18 +641,28 @@ export function VideoEditorTab() {
   const addAudioFiles = async (files: File[], targetTrackId?: string) => {
     const loadedAssets: MediaAsset[] = [];
 
-    for (const file of files) {
-      const url = URL.createObjectURL(file);
-      const dur = await new Promise<number>((resolve) => {
-        const a = document.createElement('audio');
-        a.preload = 'metadata';
-        a.onloadedmetadata = () => {
-          resolve(Number.isFinite(a.duration) && a.duration > 0 ? a.duration : 5);
-        };
-        a.onerror = () => resolve(5);
-        a.src = url;
-      });
-      loadedAssets.push({kind: 'audio', file, url, durationSec: dur, width: 0, height: 0});
+    try {
+      for (let idx = 0; idx < files.length; idx++) {
+        const file = files[idx];
+        setImportProgress({
+          phase: 'processing',
+          pct: Math.round(((idx + 0.5) / Math.max(1, files.length)) * 100),
+          label: `Lade Audiospur ${idx + 1}/${files.length}: ${file.name}…`,
+        });
+        const url = URL.createObjectURL(file);
+        const dur = await new Promise<number>((resolve) => {
+          const a = document.createElement('audio');
+          a.preload = 'metadata';
+          a.onloadedmetadata = () => {
+            resolve(Number.isFinite(a.duration) && a.duration > 0 ? a.duration : 5);
+          };
+          a.onerror = () => resolve(5);
+          a.src = url;
+        });
+        loadedAssets.push({kind: 'audio', file, url, durationSec: dur, width: 0, height: 0});
+      }
+    } finally {
+      setImportProgress(null);
     }
 
     const startIndex = assetsRef.current.length;
@@ -804,6 +884,53 @@ export function VideoEditorTab() {
       }
       const cssFilter = `brightness(${bri.toFixed(2)}) contrast(${con.toFixed(2)}) saturate(${sat.toFixed(2)})`;
 
+      const playingNow = playingRef.current;
+      const nowPerf = performance.now();
+
+      const syncElProps = (
+        el: HTMLMediaElement,
+        targetRate: number,
+        audible: boolean,
+        targetVolume: number,
+      ) => {
+        if (el.muted !== !audible) el.muted = !audible;
+        const clampedVol = audible ? Math.max(0, Math.min(1, targetVolume)) : 0;
+        if (Math.abs(el.volume - clampedVol) > 0.005) el.volume = clampedVol;
+        if (Math.abs(el.playbackRate - targetRate) > 0.005) el.playbackRate = targetRate;
+      };
+
+      const safeSyncCurrentTime = (el: HTMLMediaElement, key: string, targetLocal: number) => {
+        if (el.readyState < 1) return;
+        const clampedLocal =
+          el.duration && Number.isFinite(el.duration)
+            ? Math.max(0, Math.min(el.duration, targetLocal))
+            : Math.max(0, targetLocal);
+        const drift = Math.abs(el.currentTime - clampedLocal);
+        if (!playingNow) {
+          if (drift > 0.04) {
+            try {
+              el.currentTime = clampedLocal;
+              lastSeekTimeRef.current[key] = nowPerf;
+            } catch {
+              // ignore seek before metadata
+            }
+          }
+          return;
+        }
+        // While actively playing, never force a seek during audio sink warmup/seek or on minor clock drift
+        if (el.seeking) return;
+        const lastSeek = lastSeekTimeRef.current[key] ?? 0;
+        if (nowPerf - lastSeek < 900) return;
+        if (drift > 0.48) {
+          try {
+            el.currentTime = clampedLocal;
+            lastSeekTimeRef.current[key] = nowPerf;
+          } catch {
+            // ignore
+          }
+        }
+      };
+
       const drawClipOnCanvas = (
         clip: EditorClipSpec,
         alphaOverride?: number,
@@ -821,23 +948,57 @@ export function VideoEditorTab() {
             : clip.trimStart + Math.max(0, t - clip.startSec) * clip.speed;
         const targetLocal = Math.max(clip.trimStart, Math.min(clip.trimEnd, computedLocal));
         if (syncMedia) {
-          if (Math.abs(video.currentTime - targetLocal) > 0.14) {
-            try {
-              video.currentTime = Math.min(video.duration || targetLocal, targetLocal);
-            } catch {
-              // ignore seek before metadata
-            }
-          }
-          video.playbackRate = clip.speed;
           const audible = isTrackAudible(clip.trackId) && !clip.muted;
           const vScale = volumeMult !== undefined ? Math.max(0, Math.min(1, volumeMult)) : 1;
-          video.volume = audible ? Math.min(1, clip.volume * vScale) : 0;
+          syncElProps(video, clip.speed, audible, clip.volume * vScale);
+          safeSyncCurrentTime(video, `v:${clip.id}`, targetLocal);
         }
 
-        if (video.readyState < 2 || !video.videoWidth) return;
+        const hasLiveFrame = video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0;
+        const cached = lastGoodFrameRef.current[clip.id];
+        let drawSource: CanvasImageSource | null = null;
+        let vw = 0;
+        let vh = 0;
 
-        const vw = video.videoWidth;
-        const vh = video.videoHeight;
+        if (hasLiveFrame && !video.seeking) {
+          drawSource = video;
+          vw = video.videoWidth;
+          vh = video.videoHeight;
+          if (!cached || cached.src !== video.currentSrc || nowPerf - cached.capturedAt > 80) {
+            const scaleDown = Math.min(1, 960 / Math.max(vw, vh));
+            const cw = Math.max(2, Math.round(vw * scaleDown));
+            const ch = Math.max(2, Math.round(vh * scaleDown));
+            const offCanvas =
+              cached && cached.canvas.width === cw && cached.canvas.height === ch
+                ? cached.canvas
+                : document.createElement('canvas');
+            if (offCanvas.width !== cw || offCanvas.height !== ch) {
+              offCanvas.width = cw;
+              offCanvas.height = ch;
+            }
+            const offCtx = offCanvas.getContext('2d');
+            if (offCtx) {
+              offCtx.drawImage(video, 0, 0, cw, ch);
+              lastGoodFrameRef.current[clip.id] = {
+                canvas: offCanvas,
+                src: video.currentSrc,
+                w: vw,
+                h: vh,
+                capturedAt: nowPerf,
+              };
+            }
+          }
+        } else if (cached && cached.src === video.currentSrc) {
+          drawSource = cached.canvas;
+          vw = cached.w;
+          vh = cached.h;
+        } else if (hasLiveFrame) {
+          drawSource = video;
+          vw = video.videoWidth;
+          vh = video.videoHeight;
+        }
+
+        if (!drawSource || !vw || !vh) return;
         const clipDur = Math.max(0.1, (clip.trimEnd - clip.trimStart) / clip.speed);
         const localElapsed = Math.max(0, t - clip.startSec);
         const localRemain = Math.max(0, clipDur - localElapsed);
@@ -947,7 +1108,7 @@ export function VideoEditorTab() {
           ctx.filter = `${cssFilter} blur(18px) brightness(0.85)`;
           const bw = vw * scaleCover;
           const bh = vh * scaleCover;
-          ctx.drawImage(video, (w - bw) / 2, (h - bh) / 2, bw, bh);
+          ctx.drawImage(drawSource, (w - bw) / 2, (h - bh) / 2, bw, bh);
           ctx.restore();
           ctx.filter = extraFilter ? `${cssFilter} ${extraFilter}` : cssFilter;
         }
@@ -955,7 +1116,7 @@ export function VideoEditorTab() {
         ctx.translate(geom.cx + dx, geom.cy + dy);
         if (Math.abs(rotRad) > 0.001) ctx.rotate(rotRad);
         if (Math.abs(scaleMult - 1) > 0.001) ctx.scale(scaleMult, scaleMult);
-        ctx.drawImage(video, -geom.fw / 2, -geom.fh / 2, geom.fw, geom.fh);
+        ctx.drawImage(drawSource, -geom.fw / 2, -geom.fh / 2, geom.fw, geom.fh);
         ctx.restore();
       };
 
@@ -1234,7 +1395,7 @@ export function VideoEditorTab() {
         }
       }
 
-      // Sync audio clips volume & position (supports both standalone audio & detached video audio)
+      // Sync audio clips volume, mute & position (supports both standalone audio & detached video audio)
       if (syncMedia) {
         audioClips.forEach((ac) => {
           const el = audioClipRefs.current[ac.id];
@@ -1243,10 +1404,6 @@ export function VideoEditorTab() {
           const active = t >= ac.startSec && t <= ac.startSec + dur;
           if (active) {
             const localT = ac.trimStart + (t - ac.startSec) * ac.speed;
-            if (Math.abs(el.currentTime - localT) > 0.14) {
-              el.currentTime = Math.min(el.duration || localT, localT);
-            }
-            el.playbackRate = ac.speed;
             const audible = isTrackAudible(ac.trackId) && !ac.muted;
             let fadeMult = 1;
             const localElapsed = t - ac.startSec;
@@ -1256,7 +1413,10 @@ export function VideoEditorTab() {
             if (ac.fadeOutSec > 0.05 && dur - localElapsed < ac.fadeOutSec) {
               fadeMult *= Math.max(0, Math.min(1, (dur - localElapsed) / ac.fadeOutSec));
             }
-            el.volume = audible ? Math.min(1, ac.volume * fadeMult) : 0;
+            syncElProps(el, ac.speed, audible, ac.volume * fadeMult);
+            safeSyncCurrentTime(el, `a:${ac.id}`, localT);
+          } else if (!el.muted) {
+            el.muted = true;
           }
         });
       }
@@ -1381,7 +1541,7 @@ export function VideoEditorTab() {
 
   useEffect(() => {
     if (!playing) {
-      drawFrameAt(playhead, true);
+      drawFrameAt(playheadRef.current, true);
     }
   }, [playhead, playing, drawFrameAt]);
 
@@ -1389,26 +1549,154 @@ export function VideoEditorTab() {
     if (!playing) {
       Object.values(mediaRefs.current).forEach((m) => m?.pause());
       Object.values(audioClipRefs.current).forEach((a) => a?.pause());
+      lastMasterClockRef.current = null;
       if (lastRafRef.current !== null) cancelAnimationFrame(lastRafRef.current);
+      setPlayhead(playheadRef.current);
       return;
     }
 
-    lastFrameTimeRef.current = performance.now();
+    const startNow = performance.now();
+    const startT = playheadRef.current;
+    lastMasterClockRef.current = null;
+    lastUiPlayheadSyncRef.current = startNow;
+    lastFrameTimeRef.current = startNow;
+
+    // Pre-align active elements once before playback starts so OS audio sink spin-up never triggers seeks
+    clips.forEach((c) => {
+      const el = mediaRefs.current[c.id];
+      if (!el) return;
+      const dur = (c.trimEnd - c.trimStart) / c.speed;
+      const isActive = startT >= c.startSec - 0.02 && startT <= c.startSec + dur + 0.02;
+      if (!isActive) return;
+      const audible = startT >= c.startSec && isTrackAudible(c.trackId) && !c.muted;
+      if (el.muted !== !audible) el.muted = !audible;
+      const targetVol = audible ? Math.max(0, Math.min(1, c.volume)) : 0;
+      if (Math.abs(el.volume - targetVol) > 0.005) el.volume = targetVol;
+      if (Math.abs(el.playbackRate - c.speed) > 0.005) el.playbackRate = c.speed;
+      const localT = Math.max(c.trimStart, Math.min(c.trimEnd, c.trimStart + Math.max(0, startT - c.startSec) * c.speed));
+      if (el.readyState >= 1 && Math.abs(el.currentTime - localT) > 0.04) {
+        try {
+          el.currentTime = el.duration && Number.isFinite(el.duration) ? Math.min(el.duration, localT) : localT;
+        } catch {
+          // ignore
+        }
+      }
+      lastSeekTimeRef.current[`v:${c.id}`] = startNow;
+      if (el.paused) el.play().catch(() => undefined);
+    });
+
+    audioClips.forEach((ac) => {
+      const el = audioClipRefs.current[ac.id];
+      if (!el) return;
+      const dur = (ac.trimEnd - ac.trimStart) / ac.speed;
+      const isActive = startT >= ac.startSec - 0.02 && startT <= ac.startSec + dur + 0.02;
+      if (!isActive) return;
+      const audible = startT >= ac.startSec && isTrackAudible(ac.trackId) && !ac.muted;
+      if (el.muted !== !audible) el.muted = !audible;
+      const targetVol = audible ? Math.max(0, Math.min(1, ac.volume)) : 0;
+      if (Math.abs(el.volume - targetVol) > 0.005) el.volume = targetVol;
+      if (Math.abs(el.playbackRate - ac.speed) > 0.005) el.playbackRate = ac.speed;
+      const localT = Math.max(ac.trimStart, Math.min(ac.trimEnd, ac.trimStart + Math.max(0, startT - ac.startSec) * ac.speed));
+      if (el.readyState >= 1 && Math.abs(el.currentTime - localT) > 0.04) {
+        try {
+          el.currentTime = el.duration && Number.isFinite(el.duration) ? Math.min(el.duration, localT) : localT;
+        } catch {
+          // ignore
+        }
+      }
+      lastSeekTimeRef.current[`a:${ac.id}`] = startNow;
+      if (el.paused) el.play().catch(() => undefined);
+    });
 
     const step = (now: number) => {
       if (!playingRef.current) return;
-      const dt = Math.min(0.1, (now - lastFrameTimeRef.current) / 1000);
+      const dt = Math.min(0.05, Math.max(0, (now - lastFrameTimeRef.current) / 1000));
       lastFrameTimeRef.current = now;
 
-      const nextT = playheadRef.current + dt;
+      const prevT = playheadRef.current;
+      const wallT = prevT + dt;
+
+      // Locate primary active audible stream to lock timeline to hardware audio clock (eliminates drift & re-seeks)
+      let masterCandidate: {key: string; mediaTime: number; timelineTime: number} | null = null;
+      for (const ac of audioClips) {
+        const dur = (ac.trimEnd - ac.trimStart) / ac.speed;
+        if (prevT >= ac.startSec + 0.03 && prevT <= ac.startSec + dur - 0.05 && isTrackAudible(ac.trackId) && !ac.muted) {
+          const el = audioClipRefs.current[ac.id];
+          if (el && !el.paused && !el.seeking && el.readyState >= 2) {
+            masterCandidate = {
+              key: `a:${ac.id}`,
+              mediaTime: el.currentTime,
+              timelineTime: ac.startSec + (el.currentTime - ac.trimStart) / ac.speed,
+            };
+            break;
+          }
+        }
+      }
+      if (!masterCandidate) {
+        for (const c of clips) {
+          const dur = (c.trimEnd - c.trimStart) / c.speed;
+          if (prevT >= c.startSec + 0.03 && prevT <= c.startSec + dur - 0.05 && isTrackAudible(c.trackId) && !c.muted) {
+            const el = mediaRefs.current[c.id];
+            if (el && !el.paused && !el.seeking && el.readyState >= 2) {
+              masterCandidate = {
+                key: `v:${c.id}`,
+                mediaTime: el.currentTime,
+                timelineTime: c.startSec + (el.currentTime - c.trimStart) / c.speed,
+              };
+              break;
+            }
+          }
+        }
+      }
+
+      let nextT = wallT;
+      if (masterCandidate) {
+        const prevMaster = lastMasterClockRef.current;
+        if (!prevMaster || prevMaster.key !== masterCandidate.key) {
+          lastMasterClockRef.current = {
+            key: masterCandidate.key,
+            mediaTime: masterCandidate.mediaTime,
+            lastAdvancePerf: now,
+          };
+        } else if (masterCandidate.mediaTime > prevMaster.mediaTime + 0.0005) {
+          prevMaster.mediaTime = masterCandidate.mediaTime;
+          prevMaster.lastAdvancePerf = now;
+          if (
+            masterCandidate.timelineTime >= prevT - 0.06 &&
+            Math.abs(masterCandidate.timelineTime - wallT) < 0.45
+          ) {
+            nextT = Math.max(prevT, masterCandidate.timelineTime);
+          }
+        } else if (
+          now - prevMaster.lastAdvancePerf < 400 &&
+          wallT - masterCandidate.timelineTime > 0.06
+        ) {
+          // Wait briefly for OS audio sink startup so video & audio launch locked together
+          nextT = prevT;
+        }
+      } else {
+        lastMasterClockRef.current = null;
+      }
+
       if (nextT >= totalDuration && totalDuration > 0) {
+        playheadRef.current = 0;
+        if (playheadLineElRef.current) {
+          playheadLineElRef.current.style.left = '160px';
+        }
+        if (playheadTimeElRef.current) {
+          playheadTimeElRef.current.textContent = `${formatTimecode(0)} / ${formatTimecode(totalDurationRef.current)}`;
+        }
         setPlaying(false);
         setPlayhead(0);
         return;
       }
 
+      playheadRef.current = nextT;
+
       // Active per-clip video elements (including incoming clips inside an adjacent transition window)
       const activeVideoIds = new Set<string>();
+      const prewarmVideoIds = new Set<string>();
+      const clipById = new Map<string, EditorClipSpec>();
       for (const track of videoTracksRenderOrder) {
         const tClips = clips
           .filter((c) => c.trackId === track.id)
@@ -1416,10 +1704,13 @@ export function VideoEditorTab() {
           .sort((a, b) => a.startSec - b.startSec);
         for (let ci = 0; ci < tClips.length; ci++) {
           const c = tClips[ci];
+          clipById.set(c.id, c);
           const dur = (c.trimEnd - c.trimStart) / c.speed;
           const end = c.startSec + dur;
           if (nextT >= c.startSec - 0.02 && nextT <= end + 0.02) {
             activeVideoIds.add(c.id);
+          } else if (nextT >= c.startSec - 0.4 && nextT < c.startSec - 0.02) {
+            prewarmVideoIds.add(c.id);
           }
           // Pre-roll incoming clip during outgoing transition so both streams play live
           const nxt = ci + 1 < tClips.length ? tClips[ci + 1] : null;
@@ -1436,29 +1727,99 @@ export function VideoEditorTab() {
       Object.entries(mediaRefs.current).forEach(([clipId, el]) => {
         if (!el) return;
         if (activeVideoIds.has(clipId)) {
-          if (el.paused) el.play().catch(() => undefined);
-        } else if (!el.paused) {
-          el.pause();
+          const clipSpec = clipById.get(clipId);
+          if (clipSpec && el.paused) {
+            const expectedLocal = Math.max(
+              clipSpec.trimStart,
+              Math.min(clipSpec.trimEnd, clipSpec.trimStart + Math.max(0, nextT - clipSpec.startSec) * clipSpec.speed),
+            );
+            const audible = nextT >= clipSpec.startSec && isTrackAudible(clipSpec.trackId) && !clipSpec.muted;
+            if (el.muted !== !audible) el.muted = !audible;
+            if (el.readyState >= 1 && Math.abs(el.currentTime - expectedLocal) > 0.08) {
+              try {
+                el.currentTime = el.duration && Number.isFinite(el.duration) ? Math.min(el.duration, expectedLocal) : expectedLocal;
+              } catch {
+                // ignore
+              }
+            }
+            lastSeekTimeRef.current[`v:${clipId}`] = now;
+            el.play().catch(() => undefined);
+          } else if (clipSpec && nextT < clipSpec.startSec && !el.muted) {
+            // Keep pre-roll clip silent until its timeline start
+            el.muted = true;
+          }
+        } else {
+          if (!el.paused) {
+            el.pause();
+            if (!el.muted) el.muted = true;
+          }
+          if (prewarmVideoIds.has(clipId)) {
+            const clipSpec = clipById.get(clipId);
+            const lastSeek = lastSeekTimeRef.current[`v:${clipId}`] ?? 0;
+            if (
+              clipSpec &&
+              el.readyState >= 1 &&
+              !el.seeking &&
+              now - lastSeek > 500 &&
+              Math.abs(el.currentTime - clipSpec.trimStart) > 0.08
+            ) {
+              try {
+                el.currentTime = clipSpec.trimStart;
+                lastSeekTimeRef.current[`v:${clipId}`] = now;
+              } catch {
+                // ignore
+              }
+            }
+          }
         }
       });
 
       // Active individual audio clips (including detached audio from videos)
-      const activeAudioIds = new Set<string>();
+      const activeAudioMap = new Map<string, EditorAudioClipSpec>();
       audioClips.forEach((a) => {
         const end = a.startSec + (a.trimEnd - a.trimStart) / a.speed;
-        if (nextT >= a.startSec - 0.02 && nextT <= end + 0.02) activeAudioIds.add(a.id);
+        if (nextT >= a.startSec - 0.02 && nextT <= end + 0.02) activeAudioMap.set(a.id, a);
       });
 
       Object.entries(audioClipRefs.current).forEach(([id, el]) => {
         if (!el) return;
-        if (activeAudioIds.has(id)) {
-          if (el.paused) el.play().catch(() => undefined);
+        const aSpec = activeAudioMap.get(id);
+        if (aSpec) {
+          if (el.paused) {
+            const expectedLocal = Math.max(
+              aSpec.trimStart,
+              Math.min(aSpec.trimEnd, aSpec.trimStart + Math.max(0, nextT - aSpec.startSec) * aSpec.speed),
+            );
+            const audible = nextT >= aSpec.startSec && isTrackAudible(aSpec.trackId) && !aSpec.muted;
+            if (el.muted !== !audible) el.muted = !audible;
+            if (el.readyState >= 1 && Math.abs(el.currentTime - expectedLocal) > 0.08) {
+              try {
+                el.currentTime = el.duration && Number.isFinite(el.duration) ? Math.min(el.duration, expectedLocal) : expectedLocal;
+              } catch {
+                // ignore
+              }
+            }
+            lastSeekTimeRef.current[`a:${id}`] = now;
+            el.play().catch(() => undefined);
+          }
         } else if (!el.paused) {
           el.pause();
+          if (!el.muted) el.muted = true;
         }
       });
 
-      setPlayhead(nextT);
+      // Update playhead indicators directly via DOM at 60fps; throttle full React state sync to 4Hz
+      if (playheadLineElRef.current) {
+        playheadLineElRef.current.style.left = `${160 + nextT * pxPerSecRef.current}px`;
+      }
+      if (playheadTimeElRef.current) {
+        playheadTimeElRef.current.textContent = `${formatTimecode(nextT)} / ${formatTimecode(totalDurationRef.current)}`;
+      }
+      if (now - lastUiPlayheadSyncRef.current >= 250) {
+        lastUiPlayheadSyncRef.current = now;
+        setPlayhead(nextT);
+      }
+
       drawFrameAt(nextT, true);
       lastRafRef.current = requestAnimationFrame(step);
     };
@@ -1467,11 +1828,19 @@ export function VideoEditorTab() {
     return () => {
       if (lastRafRef.current !== null) cancelAnimationFrame(lastRafRef.current);
     };
-  }, [playing, totalDuration, clips, audioClips, videoTracksRenderOrder, drawFrameAt]);
+  }, [playing, totalDuration, clips, audioClips, videoTracksRenderOrder, drawFrameAt, isTrackAudible]);
 
   const seekTo = useCallback(
     (t: number) => {
       const clamped = Math.max(0, Math.min(Math.max(0.1, totalDuration), t));
+      playheadRef.current = clamped;
+      lastMasterClockRef.current = null;
+      if (playheadLineElRef.current) {
+        playheadLineElRef.current.style.left = `${160 + clamped * pxPerSecRef.current}px`;
+      }
+      if (playheadTimeElRef.current) {
+        playheadTimeElRef.current.textContent = `${formatTimecode(clamped)} / ${formatTimecode(totalDurationRef.current)}`;
+      }
       setPlayhead(clamped);
       drawFrameAt(clamped, true);
     },
@@ -2828,10 +3197,21 @@ export function VideoEditorTab() {
     );
   };
 
+  const handleCancelExport = () => {
+    exportAbortRef.current?.abort();
+    if (activeJobIdRef.current) {
+      void commandAdapter.cancelRenderJob(activeJobIdRef.current);
+    }
+  };
+
   const handleExportMp4 = async () => {
     if (assets.length === 0 || (clips.length === 0 && audioClips.length === 0)) return;
+    const ac = new AbortController();
+    exportAbortRef.current = ac;
+    activeJobIdRef.current = undefined;
     setPlaying(false);
     setExporting(true);
+    setExportProgress({phase: 'uploading', pct: 0, label: 'Starte MP4-Export…'});
     setExportStatus(null);
     try {
       const res = await commandAdapter.renderVideoProject(
@@ -2841,6 +3221,8 @@ export function VideoEditorTab() {
           fitMode,
           qualityTier,
           fps,
+          codec,
+          gpuPreference,
           filter,
           tracks,
           clips,
@@ -2848,19 +3230,32 @@ export function VideoEditorTab() {
           subtitles,
           popups,
         },
+        (p) => {
+          if (p.jobId) activeJobIdRef.current = p.jobId;
+          setExportProgress(p);
+        },
+        ac.signal,
       );
-      triggerBlobDownload(res.blob, res.filename);
+      triggerResultDownload(res);
+      const encTag = res.encoderUsed ? ` · ${res.encoderUsed}` : '';
       setExportStatus({
         ok: true,
-        msg: `Exportiert: ${res.filename} (${formatBytes(res.outputSizeBytes)})`,
+        msg: `Exportiert: ${res.filename} (${formatBytes(res.outputSizeBytes)}${encTag})`,
       });
     } catch (err) {
-      setExportStatus({
-        ok: false,
-        msg: err instanceof Error ? err.message : 'Export fehlgeschlagen',
-      });
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setExportStatus({ok: false, msg: 'MP4-Export abgebrochen.'});
+      } else {
+        setExportStatus({
+          ok: false,
+          msg: err instanceof Error ? err.message : 'Export fehlgeschlagen',
+        });
+      }
     } finally {
       setExporting(false);
+      setExportProgress(null);
+      exportAbortRef.current = null;
+      activeJobIdRef.current = undefined;
     }
   };
 
@@ -2881,15 +3276,15 @@ export function VideoEditorTab() {
           return (
             <video
               key={`vc-${clip.id}`}
-              ref={(el) => {
-                if (el) mediaRefs.current[clip.id] = el;
-                else delete mediaRefs.current[clip.id];
-              }}
+              ref={getVideoRefCallback(clip.id)}
               src={asset.url}
               playsInline
               preload="auto"
               onLoadedData={() => {
                 if (!playingRef.current) drawFrameAt(playheadRef.current, true);
+              }}
+              onSeeked={() => {
+                if (!playingRef.current) drawFrameAt(playheadRef.current, false);
               }}
             />
           );
@@ -2900,9 +3295,7 @@ export function VideoEditorTab() {
           return (
             <audio
               key={`ac-${ac.id}`}
-              ref={(el) => {
-                audioClipRefs.current[ac.id] = el;
-              }}
+              ref={getAudioRefCallback(ac.id)}
               src={asset.url}
               preload="auto"
             />
@@ -2919,6 +3312,7 @@ export function VideoEditorTab() {
             subtitle="Mehrere Video- & Audio-Leisten mit Drag & Drop, Transitions, Pop-up Animationen, Untertiteln & Filtern"
             onFiles={(files) => void addVideoFiles(files)}
           />
+          {importProgress && <TaskProgressBar progress={importProgress} />}
           <div className="flex justify-center">
             <button
               type="button"
@@ -3081,7 +3475,7 @@ export function VideoEditorTab() {
 
             <div className="flex items-center gap-2 shrink-0">
               <span className="hidden font-mono text-xs text-zinc-500 dark:text-zinc-400 sm:inline">
-                {aspectRatio} · {qualityTier} · {fps} fps
+                {aspectRatio} · {qualityTier} · {fps} fps · {codec.toUpperCase()}
               </span>
               <button
                 type="button"
@@ -3090,10 +3484,24 @@ export function VideoEditorTab() {
                 className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-zinc-950 px-4 py-1.5 text-xs font-semibold text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
               >
                 {exporting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
-                {exporting ? 'Rendere MP4…' : 'MP4 Exportieren'}
+                {exporting
+                  ? exportProgress
+                    ? `${exportProgress.phase === 'uploading' ? 'Upload' : 'Rendere'} ${exportProgress.pct}%…`
+                    : 'Rendere MP4…'
+                  : 'MP4 Exportieren'}
               </button>
             </div>
           </div>
+
+          {importProgress && <TaskProgressBar progress={importProgress} compact />}
+
+          {exporting && (
+            <TaskProgressBar
+              progress={exportProgress}
+              label="Bereite MP4-Export vor…"
+              onCancel={handleCancelExport}
+            />
+          )}
 
           {exportStatus && (
             <div
@@ -3225,8 +3633,11 @@ export function VideoEditorTab() {
                   </button>
                 </div>
 
-                <div className="font-mono text-xs text-zinc-700 dark:text-zinc-300">
-                  {formatTimecode(playhead)} / {formatTimecode(totalDuration)}
+                <div
+                  ref={playheadTimeElRef}
+                  className="font-mono text-xs tabular-nums text-zinc-700 dark:text-zinc-300"
+                >
+                  {formatTimecode(playheadRef.current)} / {formatTimecode(totalDuration)}
                 </div>
 
                 <div className="flex items-center gap-1">
@@ -4603,14 +5014,15 @@ export function VideoEditorTab() {
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2.5 pt-1">
+                    <div className="grid grid-cols-3 gap-2 pt-1">
                       <select
                         value={qualityTier}
-                        onChange={(e) => setQualityTier(e.target.value as '720p' | '1080p')}
+                        onChange={(e) => setQualityTier(e.target.value as '720p' | '1080p' | '2160p')}
                         className="rounded border border-zinc-300 bg-white px-2 py-1 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-900"
                       >
                         <option value="720p">720p HD</option>
-                        <option value="1080p">1080p Full HD</option>
+                        <option value="1080p">1080p FHD</option>
+                        <option value="2160p">4K UHD</option>
                       </select>
                       <select
                         value={fps}
@@ -4621,6 +5033,22 @@ export function VideoEditorTab() {
                         <option value={30}>30 fps</option>
                         <option value={60}>60 fps</option>
                       </select>
+                      <select
+                        value={codec}
+                        onChange={(e) => setCodec(e.target.value as 'h264' | 'h265')}
+                        className="rounded border border-zinc-300 bg-white px-2 py-1 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-900"
+                      >
+                        <option value="h264">H.264</option>
+                        <option value="h265">H.265</option>
+                      </select>
+                    </div>
+
+                    <div className="pt-1">
+                      <GpuEncoderSelect
+                        compact
+                        value={gpuPreference}
+                        onChange={setGpuPreference}
+                      />
                     </div>
                   </div>
                 )}
@@ -4745,7 +5173,8 @@ export function VideoEditorTab() {
 
                 {/* Global Playhead Vertical Line + Top Scrubber Handle */}
                 <div
-                  style={{left: `${160 + playhead * pxPerSec}px`}}
+                  ref={playheadLineElRef}
+                  style={{left: `${160 + playheadRef.current * pxPerSec}px`}}
                   className="pointer-events-none absolute top-0 bottom-0 z-30 w-0.5 bg-red-500"
                 >
                   <div className=" -ml-1.5 h-3 w-3.5 rounded-b-sm bg-red-500" />

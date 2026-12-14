@@ -18,9 +18,10 @@ import {
   Sparkles,
 } from 'lucide-react';
 import {FileDropzone} from '../components/FileDropzone';
+import {TaskProgressBar} from '../components/TaskProgressBar';
 import {commandAdapter} from '../core/runtimeAdapter';
-import type {AudioProcessOptions} from '../shared/types';
-import {formatBytes, formatTimecode, triggerBlobDownload} from '../utils/formatters';
+import type {AudioProcessOptions, TransferProgress} from '../shared/types';
+import {formatBytes, formatTimecode, triggerResultDownload} from '../utils/formatters';
 
 const EQ_FREQUENCIES = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 const EQ_LABELS = ['31', '62', '125', '250', '500', '1k', '2k', '4k', '8k', '16k'];
@@ -188,7 +189,11 @@ export function AudioEditorTab() {
   const [outputFormat, setOutputFormat] = useState<AudioProcessOptions['outputFormat']>('mp3');
   const [bitrate, setBitrate] = useState<AudioProcessOptions['bitrate']>('320k');
   const [exporting, setExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState<TransferProgress | null>(null);
+  const [fileLoadProgress, setFileLoadProgress] = useState<TransferProgress | null>(null);
   const [exportStatus, setExportStatus] = useState<{ok: boolean; msg: string} | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
+  const activeJobIdRef = useRef<string | undefined>(undefined);
 
   // Canvas & DSP refs
   const waveformCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -373,6 +378,11 @@ export function AudioEditorTab() {
     stopPlayback();
     setFile(picked);
     setDecoding(true);
+    setFileLoadProgress({
+      phase: 'processing',
+      pct: 15,
+      label: `Lese ${picked.name} (${formatBytes(picked.size)})…`,
+    });
     setDecodeError(null);
     setExportStatus(null);
     setClipLatched(false);
@@ -382,7 +392,17 @@ export function AudioEditorTab() {
         audioCtxRef.current = new AudioContext();
       }
       const arrayBuf = await picked.arrayBuffer();
+      setFileLoadProgress({
+        phase: 'processing',
+        pct: 55,
+        label: 'Dekodiere Audiospur & Wellenform…',
+      });
       const decoded = await audioCtxRef.current.decodeAudioData(arrayBuf);
+      setFileLoadProgress({
+        phase: 'processing',
+        pct: 88,
+        label: 'Analysiere Peak-Pegel & Kanäle…',
+      });
 
       // Compute true sample peak across all channels
       let maxAbs = 0;
@@ -406,6 +426,7 @@ export function AudioEditorTab() {
       setDecodeError('Audiospur konnte im Browser nicht dekodiert werden. Prüfe das Dateiformat.');
     } finally {
       setDecoding(false);
+      setFileLoadProgress(null);
     }
   };
 
@@ -1379,42 +1400,68 @@ export function AudioEditorTab() {
     }
   };
 
+  const handleCancelExport = () => {
+    exportAbortRef.current?.abort();
+    if (activeJobIdRef.current) {
+      void commandAdapter.cancelRenderJob(activeJobIdRef.current);
+    }
+  };
+
   const handleExport = async () => {
     if (!file || !audioBuffer) return;
+    const ac = new AbortController();
+    exportAbortRef.current = ac;
+    activeJobIdRef.current = undefined;
     setExporting(true);
+    setExportProgress({phase: 'uploading', pct: 0, label: 'Starte Audio-Master-Export…'});
     setExportStatus(null);
     try {
-      const result = await commandAdapter.processAudio(file, {
-        trimStart,
-        trimEnd,
-        cutMode,
-        gainDb,
-        normalize,
-        preventClipping,
-        compressor,
-        mono,
-        playbackSpeed,
-        highpassHz,
-        lowpassHz,
-        fadeInSec,
-        fadeOutSec,
-        eqBands,
-        outputFormat,
-        bitrate,
-        durationSec: audioBuffer.duration,
-      });
-      triggerBlobDownload(result.blob, result.filename);
+      const result = await commandAdapter.processAudio(
+        file,
+        {
+          trimStart,
+          trimEnd,
+          cutMode,
+          gainDb,
+          normalize,
+          preventClipping,
+          compressor,
+          mono,
+          playbackSpeed,
+          highpassHz,
+          lowpassHz,
+          fadeInSec,
+          fadeOutSec,
+          eqBands,
+          outputFormat,
+          bitrate,
+          durationSec: audioBuffer.duration,
+        },
+        (p) => {
+          if (p.jobId) activeJobIdRef.current = p.jobId;
+          setExportProgress(p);
+        },
+        ac.signal,
+      );
+      triggerResultDownload(result);
       setExportStatus({
         ok: true,
         msg: `Exportiert: ${result.filename} (${formatBytes(result.outputSizeBytes)})`,
       });
     } catch (err) {
-      setExportStatus({
-        ok: false,
-        msg: err instanceof Error ? err.message : 'Export fehlgeschlagen',
-      });
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setExportStatus({ok: false, msg: 'Audio-Export abgebrochen.'});
+      } else {
+        setExportStatus({
+          ok: false,
+          msg: err instanceof Error ? err.message : 'Export fehlgeschlagen',
+        });
+      }
     } finally {
       setExporting(false);
+      setExportProgress(null);
+      exportAbortRef.current = null;
+      activeJobIdRef.current = undefined;
     }
   };
 
@@ -1524,9 +1571,12 @@ export function AudioEditorTab() {
             {/* Waveform Display */}
             <div className="mt-4">
               {decoding ? (
-                <div className="flex h-40 items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-zinc-50 text-xs text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-400">
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  Dekodiere Audiospur…
+                <div className="flex h-40 flex-col items-center justify-center rounded-lg border border-zinc-200 bg-zinc-50 px-6 dark:border-zinc-800 dark:bg-zinc-900/50">
+                  <TaskProgressBar
+                    progress={fileLoadProgress}
+                    label="Dekodiere Audiospur…"
+                    className="w-full max-w-md"
+                  />
                 </div>
               ) : decodeError ? (
                 <div className="flex h-40 items-center justify-center gap-2 rounded-lg border border-red-300 bg-red-50/40 px-4 text-xs text-red-700 dark:border-red-900 dark:bg-red-950/30 dark:text-red-400">
@@ -2031,9 +2081,22 @@ export function AudioEditorTab() {
                   className="inline-flex items-center gap-2 rounded-md bg-zinc-950 px-5 py-2 text-xs font-semibold text-white transition-colors hover:bg-zinc-800 disabled:opacity-50 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
                 >
                   {exporting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
-                  {exporting ? 'Rendere Audio…' : 'Master exportieren'}
+                  {exporting
+                    ? exportProgress
+                      ? `${exportProgress.phase === 'uploading' ? 'Upload' : 'Rendere'} ${exportProgress.pct}%…`
+                      : 'Rendere Audio…'
+                    : 'Master exportieren'}
                 </button>
               </div>
+
+              {exporting && (
+                <TaskProgressBar
+                  progress={exportProgress}
+                  label="Bereite Audio-Export vor…"
+                  onCancel={handleCancelExport}
+                  className="mt-4"
+                />
+              )}
             </section>
           </div>
         </>

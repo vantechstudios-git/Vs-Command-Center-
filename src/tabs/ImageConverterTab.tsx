@@ -1,4 +1,4 @@
-import React, {useState} from 'react';
+import React, {useRef, useState} from 'react';
 import {
   Download,
   Image as ImageIcon,
@@ -10,8 +10,9 @@ import {
   RotateCw,
 } from 'lucide-react';
 import {FileDropzone} from '../components/FileDropzone';
+import {TaskProgressBar} from '../components/TaskProgressBar';
 import {commandAdapter} from '../core/runtimeAdapter';
-import type {ImageConvertOptions, ImageTargetFormat} from '../shared/types';
+import type {ImageConvertOptions, ImageTargetFormat, TransferProgress} from '../shared/types';
 import {formatBytes, triggerBlobDownload} from '../utils/formatters';
 
 interface ImageQueueItem {
@@ -44,6 +45,8 @@ export function ImageConverterTab() {
     rotate: 0,
   });
   const [batchRunning, setBatchRunning] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<TransferProgress | null>(null);
+  const batchCancelRef = useRef(false);
 
   const handleAddFiles = (files: File[]) => {
     const newEntries: ImageQueueItem[] = files.map((file) => {
@@ -88,9 +91,17 @@ export function ImageConverterTab() {
     return base;
   };
 
-  const convertOne = async (id: string) => {
+  const convertOne = async (id: string, showSoloProgress = true) => {
     const target = items.find((it) => it.id === id);
     if (!target) return;
+
+    if (showSoloProgress) {
+      setBatchProgress({
+        phase: 'processing',
+        pct: 35,
+        label: `Konvertiere ${target.file.name}…`,
+      });
+    }
 
     setItems((prev) =>
       prev.map((it) => (it.id === id ? {...it, status: 'converting', error: undefined} : it)),
@@ -127,15 +138,28 @@ export function ImageConverterTab() {
             : it,
         ),
       );
+    } finally {
+      if (showSoloProgress) {
+        setBatchProgress(null);
+      }
     }
   };
 
   const convertAll = async () => {
     if (batchRunning) return;
+    batchCancelRef.current = false;
     setBatchRunning(true);
-    for (const item of items) {
-      await convertOne(item.id);
+    for (let i = 0; i < items.length; i++) {
+      if (batchCancelRef.current) break;
+      const item = items[i];
+      setBatchProgress({
+        phase: 'processing',
+        pct: Math.max(5, Math.round((i / Math.max(1, items.length)) * 100)),
+        label: `Konvertiere Bild ${i + 1}/${items.length}: ${item.file.name}…`,
+      });
+      await convertOne(item.id, false);
     }
+    setBatchProgress(null);
     setBatchRunning(false);
   };
 
@@ -390,6 +414,22 @@ export function ImageConverterTab() {
                 </button>
               </div>
             </div>
+
+            {batchProgress && (
+              <div className="border-b border-zinc-200 px-5 py-3 dark:border-zinc-800">
+                <TaskProgressBar
+                  compact
+                  progress={batchProgress}
+                  onCancel={
+                    batchRunning
+                      ? () => {
+                          batchCancelRef.current = true;
+                        }
+                      : undefined
+                  }
+                />
+              </div>
+            )}
 
             <div className="divide-y divide-zinc-200 dark:divide-zinc-800">
               {items.map((item) => {

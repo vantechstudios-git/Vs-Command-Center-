@@ -10,6 +10,60 @@ export type ToolTabId =
 
 export type RuntimeTarget = 'web-express' | 'tauri-rust' | 'electron-ipc';
 
+export type GpuPreference = 'auto' | 'nvenc' | 'amf' | 'qsv' | 'videotoolbox' | 'cpu';
+
+export interface GpuVendorSupport {
+  available: boolean;
+  h264: boolean;
+  h265: boolean;
+}
+
+export interface GpuAccelerationInfo {
+  available: boolean;
+  recommended: GpuPreference;
+  activeLabel: string;
+  ffmpegHasHwEncoders: boolean;
+  nvidia: GpuVendorSupport;
+  amd: GpuVendorSupport;
+  intel: GpuVendorSupport;
+  apple: GpuVendorSupport;
+  vaapi: GpuVendorSupport;
+  gpuFilters?: {
+    cudaScale: boolean;
+    openclUnsharp: boolean;
+    qsvVpp: boolean;
+  };
+}
+
+export interface RenderJobProgress {
+  jobId: string;
+  status: 'queued' | 'running' | 'done' | 'error' | 'cancelled';
+  phaseLabel: string;
+  progressPct: number;
+  encoderUsed?: string;
+  fps?: number;
+  speed?: string;
+  etaSec?: number;
+  elapsedSec?: number;
+  totalDurationSec?: number;
+  outputSizeBytes?: number;
+  filename?: string;
+  downloadUrl?: string;
+  error?: string;
+}
+
+export interface TransferProgress {
+  phase: 'uploading' | 'processing' | 'downloading';
+  pct: number;
+  label: string;
+  jobId?: string;
+  encoderUsed?: string;
+  fps?: number;
+  speed?: string;
+  etaSec?: number;
+  elapsedSec?: number;
+}
+
 export interface EngineCapabilities {
   runtime: RuntimeTarget;
   ffmpeg: boolean;
@@ -17,6 +71,8 @@ export interface EngineCapabilities {
   sharp: boolean;
   youtube: boolean;
   ytDlp?: boolean;
+  gpu?: GpuAccelerationInfo;
+  maxFileBytes?: number;
 }
 
 export interface MediaProbeInfo {
@@ -58,6 +114,7 @@ export interface MediaConvertOptions {
   resolution: 'original' | '2160p' | '1080p' | '720p' | '480p';
   crf: number;
   stripAudio: boolean;
+  gpuPreference?: GpuPreference;
 }
 
 export interface AudioProcessOptions {
@@ -167,6 +224,7 @@ export type UpscaleMode =
   | 'pixel_hqx';
 
 export type UpscaleScale = '2x' | '1080p' | '2160p';
+export type UpscaleSpeedProfile = 'fast' | 'balanced' | 'quality';
 
 export interface VideoUpscaleOptions {
   mode: UpscaleMode;
@@ -176,6 +234,8 @@ export interface VideoUpscaleOptions {
   lineWeight: number;
   codec: 'h264' | 'h265';
   crf: number;
+  gpuPreference?: GpuPreference;
+  speedProfile?: UpscaleSpeedProfile;
 }
 
 // --- Video Schnittstudio (Simple Video Editor) ---
@@ -330,8 +390,10 @@ export interface VideoEditFilterSettings {
 export interface VideoEditProjectPayload {
   aspectRatio: VideoAspectRatio;
   fitMode: VideoFitMode;
-  qualityTier: '720p' | '1080p';
+  qualityTier: '720p' | '1080p' | '2160p';
   fps: 24 | 30 | 60;
+  codec?: 'h264' | 'h265';
+  gpuPreference?: GpuPreference;
   filter: VideoEditFilterSettings;
   tracks: EditorTrackSpec[];
   clips: EditorClipSpec[];

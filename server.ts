@@ -16,6 +16,22 @@ import {pipeline as streamPipeline} from 'node:stream/promises';
 import {createRequire} from 'node:module';
 import 'dotenv/config';
 import {generateProceduralTexture, processUploadedImageToTexture} from './server/textureEngine';
+import {
+  MAX_UPLOAD_FILE_BYTES,
+  MAX_SINGLE_CHUNK_BYTES,
+  RECOMMENDED_CHUNK_BYTES,
+  RenderJobManager,
+  StagedUploadManager,
+  binaryHasHardwareEncoders,
+  buildVideoEncoderPlan,
+  probeDurationQuick,
+  probeGpuAcceleration,
+  runFfmpegTracked,
+  runFfmpegWithGpuFallback,
+  type FfmpegRunProgress,
+  type ResolvedInputFile,
+} from './server/mediaEngine';
+import type {GpuAccelerationInfo} from './src/shared/types';
 
 const execFileAsync = promisify(execFile);
 const nodeRequire = createRequire(import.meta.url);
@@ -97,7 +113,9 @@ const OUTPUT_DIR = path.join(WORK_DIR, 'outputs');
 await fsp.mkdir(UPLOAD_DIR, {recursive: true});
 await fsp.mkdir(OUTPUT_DIR, {recursive: true});
 
-const MAX_FILE_BYTES = 500 * 1024 * 1024; // 500 MB
+const MAX_FILE_BYTES = MAX_UPLOAD_FILE_BYTES; // 16 GiB
+const uploadStage = new StagedUploadManager(UPLOAD_DIR);
+const renderJobs = new RenderJobManager(OUTPUT_DIR);
 
 const upload = multer({
   storage: multer.diskStorage({
@@ -107,8 +125,23 @@ const upload = multer({
       cb(null, `${crypto.randomUUID()}${ext}`);
     },
   }),
-  limits: {fileSize: MAX_FILE_BYTES},
+  limits: {
+    fileSize: MAX_FILE_BYTES,
+    fieldSize: 32 * 1024 * 1024,
+  },
 });
+
+let cachedGpuInfo: GpuAccelerationInfo = {
+  available: false,
+  recommended: 'cpu',
+  activeLabel: 'CPU (Software x264/x265)',
+  ffmpegHasHwEncoders: false,
+  nvidia: {available: false, h264: false, h265: false},
+  amd: {available: false, h264: false, h265: false},
+  intel: {available: false, h264: false, h265: false},
+  apple: {available: false, h264: false, h265: false},
+  vaapi: {available: false, h264: false, h265: false},
+};
 
 async function safeUnlink(filePath: string | undefined) {
   if (!filePath) return;
@@ -119,9 +152,11 @@ async function safeUnlink(filePath: string | undefined) {
   }
 }
 
-// Periodic temp cleanup (files older than 20 minutes)
+// Periodic temp cleanup (files older than 30 minutes)
 setInterval(async () => {
-  const cutoff = Date.now() - 20 * 60 * 1000;
+  await uploadStage.sweepExpired(30 * 60 * 1000);
+  await renderJobs.sweepExpired(20 * 60 * 1000);
+  const cutoff = Date.now() - 30 * 60 * 1000;
   for (const dir of [UPLOAD_DIR, OUTPUT_DIR]) {
     try {
       const entries = await fsp.readdir(dir);
@@ -192,12 +227,15 @@ async function checkBinary(cmd: string, args: string[]): Promise<boolean> {
   }
 }
 
+const gpuPreferenceSchema = z.enum(['auto', 'nvenc', 'amf', 'qsv', 'videotoolbox', 'cpu']).default('auto');
+
 const convertSchema = z.object({
   targetFormat: z.enum(['mp3', 'wav', 'flac', 'aac', 'ogg', 'opus', 'mp4', 'webm', 'mkv', 'mov']),
   audioBitrate: z.enum(['96k', '128k', '192k', '256k', '320k']).default('192k'),
   resolution: z.enum(['original', '2160p', '1080p', '720p', '480p']).default('original'),
   crf: z.coerce.number().int().min(14).max(36).default(22),
   stripAudio: z.union([z.boolean(), z.string()]).transform((v) => v === true || v === 'true').default(false),
+  gpuPreference: gpuPreferenceSchema,
 });
 
 const audioProcessSchema = z.object({
@@ -239,13 +277,17 @@ const upscaleSchema = z.object({
   lineWeight: z.coerce.number().min(0).max(1).default(0.45),
   codec: z.enum(['h264', 'h265']).default('h264'),
   crf: z.coerce.number().int().min(14).max(28).default(18),
+  gpuPreference: gpuPreferenceSchema,
+  speedProfile: z.enum(['fast', 'balanced', 'quality']).default('fast'),
 });
 
 const videoEditSchema = z.object({
   aspectRatio: z.enum(['16:9', '9:16', '1:1', '4:5', '21:9']).default('16:9'),
   fitMode: z.enum(['contain', 'cover', 'blur-bg']).default('cover'),
-  qualityTier: z.enum(['720p', '1080p']).default('720p'),
+  qualityTier: z.enum(['720p', '1080p', '2160p']).default('720p'),
   fps: z.coerce.number().refine((v) => v === 24 || v === 30 || v === 60).default(30),
+  codec: z.enum(['h264', 'h265']).default('h264'),
+  gpuPreference: gpuPreferenceSchema,
   filter: z.object({
     preset: z.enum(['none', 'noir', 'cinema-warm', 'crisp-cool', 'vintage', 'high-contrast']).default('none'),
     brightness: z.coerce.number().min(-0.3).max(0.3).default(0),
@@ -481,8 +523,23 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
 
 function getEditDimensions(
   aspectRatio: z.infer<typeof videoEditSchema>['aspectRatio'],
-  tier: '720p' | '1080p',
+  tier: '720p' | '1080p' | '2160p',
 ): {width: number; height: number} {
+  if (tier === '2160p') {
+    switch (aspectRatio) {
+      case '9:16':
+        return {width: 2160, height: 3840};
+      case '1:1':
+        return {width: 2160, height: 2160};
+      case '4:5':
+        return {width: 2160, height: 2700};
+      case '21:9':
+        return {width: 3840, height: 1644};
+      case '16:9':
+      default:
+        return {width: 3840, height: 2160};
+    }
+  }
   const high = tier === '1080p';
   switch (aspectRatio) {
     case '9:16':
@@ -538,9 +595,87 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
   resolvedFfmpegBin = ffmpegInfo.bin;
   resolvedFfprobeBin = ffprobeInfo.bin;
   resolvedYtDlpBin = ytDlpPath;
+
+  // Prefer hardware-encoder-capable system FFmpeg when bundled static FFmpeg lacks NVENC/AMF/QSV
+  if (!process.env.FFMPEG_PATH?.trim() && ffmpegInfo.available && resolvedFfmpegBin !== 'ffmpeg') {
+    const bundledHasHw = await binaryHasHardwareEncoders(resolvedFfmpegBin);
+    if (!bundledHasHw && (await checkBinary('ffmpeg', ['-version']))) {
+      const sysHasHw = await binaryHasHardwareEncoders('ffmpeg');
+      if (sysHasHw) {
+        resolvedFfmpegBin = 'ffmpeg';
+      }
+    }
+  }
+
   const hasFfmpeg = ffmpegInfo.available;
   const hasFfprobe = ffprobeInfo.available;
   const hasYtDlp = Boolean(resolvedYtDlpBin);
+
+  if (hasFfmpeg) {
+    cachedGpuInfo = await probeGpuAcceleration(resolvedFfmpegBin);
+  }
+
+  const optionalUploadSingle = (fieldName: string) => (req: Request, res: Response, next: NextFunction) => {
+    if (req.is('multipart/form-data')) {
+      upload.single(fieldName)(req, res, next);
+      return;
+    }
+    next();
+  };
+
+  const optionalUploadArray = (fieldName: string, maxCount: number) => (req: Request, res: Response, next: NextFunction) => {
+    if (req.is('multipart/form-data')) {
+      upload.array(fieldName, maxCount)(req, res, next);
+      return;
+    }
+    next();
+  };
+
+  const resolveSingleInput = (req: Request): ResolvedInputFile | null => {
+    if (req.file) {
+      const f = req.file;
+      return {
+        path: f.path,
+        originalname: f.originalname,
+        size: f.size,
+        cleanup: () => safeUnlink(f.path),
+      };
+    }
+    const uploadId = typeof req.body?.uploadId === 'string' ? req.body.uploadId.trim() : '';
+    if (uploadId) {
+      return uploadStage.consumeUpload(uploadId);
+    }
+    return null;
+  };
+
+  const resolveMultipleInputs = (req: Request): ResolvedInputFile[] => {
+    const uploadedFiles = (req.files as Express.Multer.File[] | undefined) || [];
+    if (uploadedFiles.length > 0) {
+      return uploadedFiles.map((f) => ({
+        path: f.path,
+        originalname: f.originalname,
+        size: f.size,
+        cleanup: () => safeUnlink(f.path),
+      }));
+    }
+    const rawIds = req.body?.uploadIds;
+    const uploadIds: string[] = Array.isArray(rawIds)
+      ? rawIds.filter((v): v is string => typeof v === 'string')
+      : [];
+    const resolved: ResolvedInputFile[] = [];
+    try {
+      for (const id of uploadIds) {
+        resolved.push(uploadStage.consumeUpload(id.trim()));
+      }
+    } catch (err) {
+      void Promise.all(resolved.map((f) => f.cleanup()));
+      throw err;
+    }
+    return resolved;
+  };
+
+  const wantsAsyncJob = (req: Request): boolean =>
+    req.query.async === '1' || req.body?.async === true || req.body?.async === 'true';
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
@@ -550,12 +685,102 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       sharp: true,
       youtube: true,
       ytDlp: hasYtDlp,
+      gpu: cachedGpuInfo,
+      maxFileBytes: MAX_FILE_BYTES,
     });
   });
 
+  // 0a. Chunked Upload Staging (eliminates HTTP 413 "File too large" on any file size up to 16 GiB)
+  app.post('/api/uploads/init', async (req: Request, res: Response) => {
+    try {
+      const filename = typeof req.body?.filename === 'string' ? req.body.filename : 'upload.bin';
+      const totalSize = Number(req.body?.totalSize || 0);
+      const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType : 'application/octet-stream';
+      const rec = await uploadStage.initUpload(filename, totalSize, mimeType);
+      res.json({
+        uploadId: rec.uploadId,
+        chunkSize: RECOMMENDED_CHUNK_BYTES,
+        maxFileBytes: MAX_FILE_BYTES,
+      });
+    } catch (err) {
+      res.status(400).json({error: err instanceof Error ? err.message : 'Upload konnte nicht gestartet werden.'});
+    }
+  });
+
+  app.put(
+    '/api/uploads/:uploadId/chunk',
+    express.raw({type: 'application/octet-stream', limit: MAX_SINGLE_CHUNK_BYTES}),
+    async (req: Request, res: Response) => {
+      try {
+        const uploadId = String(req.params.uploadId || '');
+        const offset = Number(req.query.offset ?? 0);
+        const bodyBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        const progress = await uploadStage.writeChunk(uploadId, offset, bodyBuf);
+        res.json(progress);
+      } catch (err) {
+        res.status(400).json({error: err instanceof Error ? err.message : 'Chunk-Upload fehlgeschlagen.'});
+      }
+    },
+  );
+
+  app.post('/api/uploads/:uploadId/complete', async (req: Request, res: Response) => {
+    try {
+      const uploadId = String(req.params.uploadId || '');
+      const rec = await uploadStage.completeUpload(uploadId);
+      res.json({uploadId: rec.uploadId, size: rec.bytesReceived});
+    } catch (err) {
+      res.status(400).json({error: err instanceof Error ? err.message : 'Upload-Abschluss fehlgeschlagen.'});
+    }
+  });
+
+  app.delete('/api/uploads/:uploadId', async (req: Request, res: Response) => {
+    await uploadStage.abortUpload(String(req.params.uploadId || ''));
+    res.json({ok: true});
+  });
+
+  // 0b. Async Render Job Polling & Range-Capable Streaming Download
+  app.get('/api/render-jobs/:jobId', (req: Request, res: Response) => {
+    const job = renderJobs.getJob(String(req.params.jobId || ''));
+    if (!job) {
+      res.status(404).json({error: 'Render-Job nicht gefunden oder abgelaufen.'});
+      return;
+    }
+    res.json(renderJobs.toPublicProgress(job));
+  });
+
+  app.get('/api/render-jobs/:jobId/file', (req: Request, res: Response) => {
+    const job = renderJobs.getJob(String(req.params.jobId || ''));
+    if (!job) {
+      res.status(404).json({error: 'Render-Job nicht gefunden oder abgelaufen.'});
+      return;
+    }
+    const safePath = renderJobs.getSafeOutputPath(job);
+    if (!safePath || !fs.existsSync(safePath)) {
+      res.status(409).json({error: 'Ausgabedatei noch nicht bereit.'});
+      return;
+    }
+    if (job.contentType) res.setHeader('Content-Type', job.contentType);
+    if (job.outputSizeBytes) res.setHeader('X-Output-Size', String(job.outputSizeBytes));
+    if (job.encoderUsed) res.setHeader('X-Video-Encoder', job.encoderUsed);
+    const dispMode = req.query.inline === '1' ? 'inline' : 'attachment';
+    res.setHeader('Content-Disposition', `${dispMode}; filename="${job.filename || 'output.mp4'}"`);
+    res.sendFile(safePath);
+  });
+
+  app.delete('/api/render-jobs/:jobId', async (req: Request, res: Response) => {
+    await renderJobs.cancelOrDelete(String(req.params.jobId || ''));
+    res.json({ok: true});
+  });
+
   // 1. Media Probe
-  app.post('/api/media/probe', upload.single('file'), async (req: Request, res: Response) => {
-    const file = req.file;
+  app.post('/api/media/probe', optionalUploadSingle('file'), async (req: Request, res: Response) => {
+    let file: ResolvedInputFile | null = null;
+    try {
+      file = resolveSingleInput(req);
+    } catch (err) {
+      res.status(400).json({error: err instanceof Error ? err.message : 'Ungültige Datei.'});
+      return;
+    }
     if (!file) {
       res.status(400).json({error: 'Keine Datei hochgeladen.'});
       return;
@@ -618,93 +843,182 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     } catch (err) {
       res.status(422).json({error: err instanceof Error ? err.message : 'Medienanalyse fehlgeschlagen.'});
     } finally {
-      await safeUnlink(file.path);
+      await file.cleanup();
     }
   });
 
-  // 2. Audio / Video Converter
-  app.post('/api/media/convert', upload.single('file'), async (req: Request, res: Response) => {
-    const file = req.file;
+  // 2. Audio / Video Converter (GPU-accelerated for MP4/MKV/MOV + chunked uploads + async render jobs)
+  app.post('/api/media/convert', optionalUploadSingle('file'), async (req: Request, res: Response) => {
+    let file: ResolvedInputFile | null = null;
+    try {
+      file = resolveSingleInput(req);
+    } catch (err) {
+      res.status(400).json({error: err instanceof Error ? err.message : 'Ungültige Datei.'});
+      return;
+    }
     if (!file) {
       res.status(400).json({error: 'Keine Mediendatei ausgewählt.'});
       return;
     }
     const parsed = convertSchema.safeParse(req.body);
     if (!parsed.success) {
-      await safeUnlink(file.path);
+      await file.cleanup();
       res.status(400).json({error: 'Ungültige Konvertierungsoptionen.'});
       return;
     }
 
     const opts = parsed.data;
     const outputPath = path.join(OUTPUT_DIR, `${crypto.randomUUID()}.${opts.targetFormat}`);
+    const outName = sanitizeDownloadFilename(file.originalname, opts.targetFormat);
     const isAudioOnly = ['mp3', 'wav', 'flac', 'aac', 'ogg', 'opus'].includes(opts.targetFormat);
+    const useHwVideo = !isAudioOnly && opts.targetFormat !== 'webm';
+    const encoderPlan = useHwVideo
+      ? buildVideoEncoderPlan('h264', opts.crf, opts.gpuPreference, cachedGpuInfo, 'fast')
+      : null;
 
-    const args: string[] = ['-y', '-i', file.path];
-
-    if (isAudioOnly) {
-      args.push('-vn');
-      if (opts.targetFormat === 'mp3') {
-        args.push('-c:a', 'libmp3lame', '-b:a', opts.audioBitrate);
-      } else if (opts.targetFormat === 'wav') {
-        args.push('-c:a', 'pcm_s16le');
-      } else if (opts.targetFormat === 'flac') {
-        args.push('-c:a', 'flac');
-      } else if (opts.targetFormat === 'aac') {
-        args.push('-c:a', 'aac', '-b:a', opts.audioBitrate);
-      } else if (opts.targetFormat === 'ogg') {
-        args.push('-c:a', 'libvorbis', '-b:a', opts.audioBitrate);
-      } else if (opts.targetFormat === 'opus') {
-        args.push('-c:a', 'libopus', '-b:a', opts.audioBitrate);
-      }
-    } else {
-      if (opts.resolution !== 'original') {
-        const heightMap: Record<string, number> = {
-          '2160p': 2160,
-          '1080p': 1080,
-          '720p': 720,
-          '480p': 480,
-        };
-        const h = heightMap[opts.resolution];
-        args.push('-vf', `scale=-2:${h}:flags=lanczos`);
-      }
-
-      if (opts.targetFormat === 'webm') {
-        args.push('-c:v', 'libvpx-vp9', '-crf', String(opts.crf), '-b:v', '0', '-deadline', 'realtime');
-        if (opts.stripAudio) args.push('-an');
-        else args.push('-c:a', 'libopus', '-b:a', opts.audioBitrate);
+    const buildConvertArgs = (videoEncArgs?: string[]): string[] => {
+      const args: string[] = ['-y', '-i', file!.path];
+      if (isAudioOnly) {
+        args.push('-vn');
+        if (opts.targetFormat === 'mp3') {
+          args.push('-c:a', 'libmp3lame', '-b:a', opts.audioBitrate);
+        } else if (opts.targetFormat === 'wav') {
+          args.push('-c:a', 'pcm_s16le');
+        } else if (opts.targetFormat === 'flac') {
+          args.push('-c:a', 'flac');
+        } else if (opts.targetFormat === 'aac') {
+          args.push('-c:a', 'aac', '-b:a', opts.audioBitrate);
+        } else if (opts.targetFormat === 'ogg') {
+          args.push('-c:a', 'libvorbis', '-b:a', opts.audioBitrate);
+        } else if (opts.targetFormat === 'opus') {
+          args.push('-c:a', 'libopus', '-b:a', opts.audioBitrate);
+        }
       } else {
-        args.push('-c:v', 'libx264', '-preset', 'fast', '-crf', String(opts.crf), '-pix_fmt', 'yuv420p');
-        if (opts.stripAudio) args.push('-an');
-        else args.push('-c:a', 'aac', '-b:a', opts.audioBitrate);
-        if (opts.targetFormat === 'mp4' || opts.targetFormat === 'mov') {
-          args.push('-movflags', '+faststart');
+        if (opts.resolution !== 'original') {
+          const heightMap: Record<string, number> = {
+            '2160p': 2160,
+            '1080p': 1080,
+            '720p': 720,
+            '480p': 480,
+          };
+          const h = heightMap[opts.resolution];
+          args.push('-vf', `scale=-2:${h}:flags=lanczos`);
+        }
+
+        if (opts.targetFormat === 'webm') {
+          args.push('-c:v', 'libvpx-vp9', '-crf', String(opts.crf), '-b:v', '0', '-deadline', 'realtime');
+          if (opts.stripAudio) args.push('-an');
+          else args.push('-c:a', 'libopus', '-b:a', opts.audioBitrate);
+        } else {
+          args.push(...(videoEncArgs || ['-c:v', 'libx264', '-preset', 'fast', '-crf', String(opts.crf), '-pix_fmt', 'yuv420p']));
+          if (opts.stripAudio) args.push('-an');
+          else args.push('-c:a', 'aac', '-b:a', opts.audioBitrate);
+          if (opts.targetFormat === 'mp4' || opts.targetFormat === 'mov') {
+            args.push('-movflags', '+faststart');
+          }
         }
       }
+      args.push(outputPath);
+      return args;
+    };
+
+    const runConversion = async (
+      onProgress?: (p: FfmpegRunProgress) => void,
+      onFallback?: (cpuLabel: string) => void,
+      signal?: AbortSignal,
+    ): Promise<string> => {
+      const durationSec = await probeDurationQuick(resolvedFfprobeBin, file!.path);
+      if (encoderPlan) {
+        const resEnc = await runFfmpegWithGpuFallback({
+          ffmpegBin: resolvedFfmpegBin,
+          buildArgs: (encArgs) => buildConvertArgs(encArgs),
+          plan: encoderPlan,
+          outputPath,
+          durationSec,
+          onProgress,
+          onFallbackToCpu: onFallback,
+          signal,
+        });
+        return resEnc.encoderUsed;
+      }
+      await runFfmpegTracked(resolvedFfmpegBin, buildConvertArgs(), durationSec, onProgress, signal);
+      return isAudioOnly ? 'Audio Encoder' : 'CPU (VP9)';
+    };
+
+    if (wantsAsyncJob(req)) {
+      const job = renderJobs.createJob(
+        encoderPlan ? `Konvertiere (${encoderPlan.primaryLabel})…` : `Konvertiere zu ${opts.targetFormat.toUpperCase()}…`,
+      );
+      job.status = 'running';
+      job.encoderUsed = encoderPlan ? encoderPlan.primaryLabel : isAudioOnly ? 'Audio' : 'CPU (VP9)';
+      res.status(202).json(renderJobs.toPublicProgress(job));
+
+      void (async () => {
+        try {
+          const encoderUsed = await runConversion(
+            (p) => {
+              job.progressPct = p.progressPct;
+              job.fps = p.fps;
+              job.speed = p.speed;
+              job.etaSec = p.etaSec;
+              job.elapsedSec = p.elapsedSec;
+              job.totalDurationSec = p.totalDurationSec;
+            },
+            (cpuLabel) => {
+              job.encoderUsed = `${cpuLabel} (Fallback)`;
+              job.phaseLabel = `GPU-Fallback aktiv (${cpuLabel})…`;
+            },
+            job.abortController.signal,
+          );
+          const stat = await fsp.stat(outputPath);
+          job.outputPath = outputPath;
+          job.filename = outName;
+          job.outputSizeBytes = stat.size;
+          job.encoderUsed = encoderUsed;
+          job.progressPct = 100;
+          job.phaseLabel = 'Fertig';
+          job.status = 'done';
+          job.finishedAt = Date.now();
+        } catch (err) {
+          await safeUnlink(outputPath);
+          if (job.status !== 'cancelled') {
+            job.status = 'error';
+            job.error = err instanceof Error ? err.message : 'Konvertierung fehlgeschlagen.';
+            job.finishedAt = Date.now();
+          }
+        } finally {
+          await file!.cleanup();
+        }
+      })();
+      return;
     }
 
-    args.push(outputPath);
-
     try {
-      await runFfmpeg(args);
-      const outName = sanitizeDownloadFilename(file.originalname, opts.targetFormat);
+      const encoderUsed = await runConversion();
       const stat = await fsp.stat(outputPath);
       res.setHeader('X-Output-Size', String(stat.size));
+      res.setHeader('X-Video-Encoder', encoderUsed);
       res.setHeader('Content-Disposition', `attachment; filename="${outName}"`);
       res.sendFile(outputPath, async () => {
-        await safeUnlink(file.path);
+        await file!.cleanup();
         await safeUnlink(outputPath);
       });
     } catch (err) {
-      await safeUnlink(file.path);
+      await file.cleanup();
       await safeUnlink(outputPath);
       res.status(500).json({error: err instanceof Error ? err.message : 'Konvertierung fehlgeschlagen.'});
     }
   });
 
   // 3. Audio Studio Processor (Cut/Trim, Gain, Filters, 10-Band EQ, Normalize, Export)
-  app.post('/api/audio/process', upload.single('file'), async (req: Request, res: Response) => {
-    const file = req.file;
+  app.post('/api/audio/process', optionalUploadSingle('file'), async (req: Request, res: Response) => {
+    let file: ResolvedInputFile | null = null;
+    try {
+      file = resolveSingleInput(req);
+    } catch (err) {
+      res.status(400).json({error: err instanceof Error ? err.message : 'Ungültige Audiodatei.'});
+      return;
+    }
     if (!file) {
       res.status(400).json({error: 'Keine Audiodatei hochgeladen.'});
       return;
@@ -712,9 +1026,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
 
     let rawOptions: unknown;
     try {
-      rawOptions = typeof req.body.options === 'string' ? JSON.parse(req.body.options) : req.body;
+      rawOptions = typeof req.body.options === 'string' ? JSON.parse(req.body.options) : (req.body.options || req.body);
     } catch {
-      await safeUnlink(file.path);
+      await file.cleanup();
       res.status(400).json({error: 'Ungültige Audio-Parameter.'});
       return;
     }
@@ -824,18 +1138,63 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     }
     args.push(outputPath);
 
+    const outName = sanitizeDownloadFilename(file.originalname, opts.outputFormat);
+
+    if (wantsAsyncJob(req)) {
+      const job = renderJobs.createJob('Rendere Audio-Master…');
+      job.status = 'running';
+      job.encoderUsed = 'Audio DSP';
+      res.status(202).json(renderJobs.toPublicProgress(job));
+
+      void (async () => {
+        try {
+          const estDur = opts.durationSec > 0 ? opts.durationSec : await probeDurationQuick(resolvedFfprobeBin, file!.path);
+          await runFfmpegTracked(
+            resolvedFfmpegBin,
+            args,
+            estDur,
+            (p) => {
+              job.progressPct = p.progressPct;
+              job.speed = p.speed;
+              job.etaSec = p.etaSec;
+              job.elapsedSec = p.elapsedSec;
+              job.totalDurationSec = p.totalDurationSec;
+            },
+            job.abortController.signal,
+          );
+          const stat = await fsp.stat(outputPath);
+          job.outputPath = outputPath;
+          job.filename = outName;
+          job.outputSizeBytes = stat.size;
+          job.progressPct = 100;
+          job.phaseLabel = 'Fertig';
+          job.status = 'done';
+          job.finishedAt = Date.now();
+        } catch (err) {
+          await safeUnlink(outputPath);
+          if (job.status !== 'cancelled') {
+            job.status = 'error';
+            job.error = err instanceof Error ? err.message : 'Audio-Bearbeitung fehlgeschlagen.';
+            job.finishedAt = Date.now();
+          }
+        } finally {
+          await file!.cleanup();
+        }
+      })();
+      return;
+    }
+
     try {
       await runFfmpeg(args);
-      const outName = sanitizeDownloadFilename(file.originalname, opts.outputFormat);
       const stat = await fsp.stat(outputPath);
       res.setHeader('X-Output-Size', String(stat.size));
       res.setHeader('Content-Disposition', `attachment; filename="${outName}"`);
       res.sendFile(outputPath, async () => {
-        await safeUnlink(file.path);
+        await file!.cleanup();
         await safeUnlink(outputPath);
       });
     } catch (err) {
-      await safeUnlink(file.path);
+      await file.cleanup();
       await safeUnlink(outputPath);
       res.status(500).json({error: err instanceof Error ? err.message : 'Audio-Bearbeitung fehlgeschlagen.'});
     }
@@ -1193,26 +1552,31 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
             ),
           ]);
 
-          const vArgs =
-            chosenFormat.container === 'mp4'
-              ? ['-c:v', 'copy']
-              : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p'];
           const aArgs =
             audioFormat.container === 'mp4'
               ? ['-c:a', 'copy']
               : ['-c:a', 'aac', '-b:a', '192k'];
 
-          await runFfmpeg([
-            '-y',
-            '-i', tempVideo,
-            '-i', tempAudio,
-            '-map', '0:v:0',
-            '-map', '1:a:0',
-            ...vArgs,
-            ...aArgs,
-            '-movflags', '+faststart',
-            tempOut,
-          ]);
+          if (chosenFormat.container === 'mp4') {
+            await runFfmpeg([
+              '-y', '-i', tempVideo, '-i', tempAudio,
+              '-map', '0:v:0', '-map', '1:a:0',
+              '-c:v', 'copy', ...aArgs, '-movflags', '+faststart', tempOut,
+            ]);
+          } else {
+            const ytPlan = buildVideoEncoderPlan('h264', 20, 'auto', cachedGpuInfo, 'veryfast');
+            await runFfmpegWithGpuFallback({
+              ffmpegBin: resolvedFfmpegBin,
+              buildArgs: (encArgs) => [
+                '-y', '-i', tempVideo, '-i', tempAudio,
+                '-map', '0:v:0', '-map', '1:a:0',
+                ...encArgs, ...aArgs, '-movflags', '+faststart', tempOut,
+              ],
+              plan: ytPlan,
+              outputPath: tempOut,
+              durationSec: Number(info.videoDetails.lengthSeconds || 1),
+            });
+          }
 
           const stat = await fsp.stat(tempOut);
           const downloadName = sanitizeDownloadFilename(info.videoDetails.title || 'youtube_video', 'mp4');
@@ -2042,22 +2406,41 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         job.phaseLabel = 'FFmpeg Audio-Muxing (MP4)…';
         job.progressPct = 76;
 
-        const vArgs =
-          chosenFormat.container === 'mp4'
-            ? ['-c:v', 'copy']
-            : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p'];
         const aArgs =
           audioFormat.container === 'mp4'
             ? ['-c:a', 'copy']
             : ['-c:a', 'aac', '-b:a', '192k'];
 
-        await runFfmpegWithProgress(
-          job,
-          ['-y', '-i', tempVideo, '-i', tempAudio, '-map', '0:v:0', '-map', '1:a:0', ...vArgs, ...aArgs, '-movflags', '+faststart', tempOut],
-          Math.max(1, durationSec),
-          76,
-          99,
-        );
+        if (chosenFormat.container === 'mp4') {
+          await runFfmpegWithProgress(
+            job,
+            ['-y', '-i', tempVideo, '-i', tempAudio, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', ...aArgs, '-movflags', '+faststart', tempOut],
+            Math.max(1, durationSec),
+            76,
+            99,
+          );
+        } else {
+          const ytPlan = buildVideoEncoderPlan('h264', 20, 'auto', cachedGpuInfo, 'veryfast');
+          job.phaseLabel = `FFmpeg Transcode (${ytPlan.primaryLabel})…`;
+          await runFfmpegWithGpuFallback({
+            ffmpegBin: resolvedFfmpegBin,
+            buildArgs: (encArgs) => [
+              '-y', '-i', tempVideo, '-i', tempAudio,
+              '-map', '0:v:0', '-map', '1:a:0',
+              ...encArgs, ...aArgs, '-movflags', '+faststart', tempOut,
+            ],
+            plan: ytPlan,
+            outputPath: tempOut,
+            durationSec: Math.max(1, durationSec),
+            onProgress: (p) => {
+              job.progressPct = Math.min(99, 76 + Math.round((p.progressPct / 100) * 23));
+            },
+            onFallbackToCpu: (cpuLabel) => {
+              job.phaseLabel = `FFmpeg Transcode (${cpuLabel})…`;
+            },
+            signal: job.abortController.signal,
+          });
+        }
 
         await Promise.all([safeUnlink(tempVideo), safeUnlink(tempAudio)]);
         const stat = await fsp.stat(tempOut);
@@ -2230,9 +2613,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     res.json({ok: true});
   });
 
-  // 6. Video Upscaler (Anime4K-inspired multi-stage filter pipeline + HQx + CAS)
-  app.post('/api/video/upscale', upload.single('file'), async (req: Request, res: Response) => {
-    const file = req.file;
+  // 6. Video Upscaler (Anime4K-inspired multi-stage filter pipeline + HQx + CAS + GPU Acceleration)
+  app.post('/api/video/upscale', optionalUploadSingle('file'), async (req: Request, res: Response) => {
+    let file: ResolvedInputFile | null = null;
+    try {
+      file = resolveSingleInput(req);
+    } catch (err) {
+      res.status(400).json({error: err instanceof Error ? err.message : 'Ungültige Videodatei.'});
+      return;
+    }
     if (!file) {
       res.status(400).json({error: 'Kein Video hochgeladen.'});
       return;
@@ -2240,102 +2629,248 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
 
     const parsed = upscaleSchema.safeParse(req.body);
     if (!parsed.success) {
-      await safeUnlink(file.path);
+      await file.cleanup();
       res.status(400).json({error: 'Ungültige Upscale-Einstellungen.'});
       return;
     }
 
     const opts = parsed.data;
+    const speedProfile = opts.speedProfile || 'fast';
     const outputPath = path.join(OUTPUT_DIR, `${crypto.randomUUID()}.mp4`);
-    const filters: string[] = [];
+    const outName = sanitizeDownloadFilename(
+      `${path.basename(file.originalname, path.extname(file.originalname))}_${opts.mode}_${opts.scale}`,
+      'mp4',
+    );
 
-    // Stage 1: Denoise / Artifact cleanup
-    if (opts.denoise > 0.05) {
-      if (opts.mode === 'anime4k_b') {
-        const thresh = (0.02 + opts.denoise * 0.06).toFixed(3);
-        filters.push(`atadenoise=0a=${thresh}:0b=${thresh}`);
-      } else {
-        const thresh = (0.015 + opts.denoise * 0.04).toFixed(3);
-        filters.push(`atadenoise=0a=${thresh}:0b=${thresh}`);
-      }
-    }
-
-    // Stage 2: Spatial Upscale
     const scaleExpr =
       opts.scale === '2x'
-        ? 'iw*2:ih*2'
+        ? 'trunc(iw*2/2)*2:trunc(ih*2/2)*2'
         : opts.scale === '1080p'
           ? '-2:1080'
           : '-2:2160';
 
-    if (opts.mode === 'pixel_hqx') {
-      filters.push('hqx=2');
-      if (opts.scale !== '2x') {
-        filters.push(`scale=${scaleExpr}:flags=neighbor`);
-      }
-    } else if (opts.mode === 'anime4k_b') {
-      filters.push(`scale=${scaleExpr}:flags=spline+accurate_rnd`);
-    } else {
-      filters.push(`scale=${scaleExpr}:flags=lanczos+accurate_rnd`);
-    }
-
-    // Stage 3: Edge Enhancement, Line Thinning / Contrast Adaptive Sharpening
     const casStrength = Math.min(1, Math.max(0.05, opts.sharpness * 0.68)).toFixed(2);
-    if (opts.mode === 'anime4k_a') {
-      filters.push(`cas=strength=${casStrength}`);
-      if (opts.lineWeight > 0.05) {
-        const lumaAmount = (0.3 + opts.lineWeight * 1.1).toFixed(2);
-        filters.push(`unsharp=5:5:${lumaAmount}:3:3:0.2`);
-      }
-      filters.push('eq=contrast=1.03:saturation=1.04');
-    } else if (opts.mode === 'anime4k_b') {
-      filters.push(`cas=strength=${casStrength}`);
-      filters.push(`unsharp=3:3:${(0.25 + opts.sharpness * 0.5).toFixed(2)}:3:3:0.15`);
-    } else if (opts.mode === 'anime4k_c') {
-      filters.push(`cas=strength=${Math.min(1, Number(casStrength) + 0.15).toFixed(2)}`);
-      filters.push(`unsharp=3:3:${(0.6 + opts.lineWeight * 1.3).toFixed(2)}:3:3:0.4`);
-      filters.push('eq=contrast=1.05:saturation=1.06');
-    } else if (opts.mode === 'realesrgan_crisp') {
-      filters.push(`cas=strength=${casStrength}`);
-      filters.push(`unsharp=5:5:${(0.35 + opts.sharpness * 0.6).toFixed(2)}:5:5:0.1`);
-    }
+    const filterThreads = String(Math.max(2, Math.min(8, os.cpus().length || 4)));
 
-    const vCodec = opts.codec === 'h265' ? 'libx265' : 'libx264';
-    const args: string[] = [
-      '-y',
-      '-i', file.path,
-      '-vf', filters.join(','),
-      '-c:v', vCodec,
-      '-preset', 'fast',
-      '-crf', String(opts.crf),
-      '-pix_fmt', 'yuv420p',
-      '-c:a', 'copy',
-      '-movflags', '+faststart',
-      outputPath,
-    ];
+    const buildUpscaleFilterChain = (allowCudaScale: boolean): string[] => {
+      const filters: string[] = [];
+
+      if (speedProfile === 'quality') {
+        // High-precision multi-stage reference pipeline (slower CPU stages)
+        if (opts.denoise > 0.05) {
+          const thresh = (
+            opts.mode === 'anime4k_b' ? 0.02 + opts.denoise * 0.06 : 0.015 + opts.denoise * 0.04
+          ).toFixed(3);
+          filters.push(`atadenoise=0a=${thresh}:0b=${thresh}`);
+        }
+        if (opts.mode === 'pixel_hqx') {
+          filters.push('hqx=2');
+          if (opts.scale !== '2x') filters.push(`scale=${scaleExpr}:flags=neighbor`);
+        } else if (opts.mode === 'anime4k_b') {
+          filters.push(`scale=${scaleExpr}:flags=spline+accurate_rnd`);
+        } else {
+          filters.push(`scale=${scaleExpr}:flags=lanczos+accurate_rnd`);
+        }
+        if (opts.mode === 'anime4k_a') {
+          filters.push(`cas=strength=${casStrength}`);
+          if (opts.lineWeight > 0.05) {
+            filters.push(`unsharp=5:5:${(0.3 + opts.lineWeight * 1.1).toFixed(2)}:3:3:0.2`);
+          }
+          filters.push('eq=contrast=1.03:saturation=1.04');
+        } else if (opts.mode === 'anime4k_b') {
+          filters.push(`cas=strength=${casStrength}`);
+          filters.push(`unsharp=3:3:${(0.25 + opts.sharpness * 0.5).toFixed(2)}:3:3:0.15`);
+        } else if (opts.mode === 'anime4k_c') {
+          filters.push(`cas=strength=${Math.min(1, Number(casStrength) + 0.15).toFixed(2)}`);
+          filters.push(`unsharp=3:3:${(0.6 + opts.lineWeight * 1.3).toFixed(2)}:3:3:0.4`);
+          filters.push('eq=contrast=1.05:saturation=1.06');
+        } else if (opts.mode === 'realesrgan_crisp') {
+          filters.push(`cas=strength=${casStrength}`);
+          filters.push(`unsharp=5:5:${(0.35 + opts.sharpness * 0.6).toFixed(2)}:5:5:0.1`);
+        }
+        return filters;
+      }
+
+      // Fast / Balanced Pipeline: run denoise, color EQ & line-prep BEFORE scaling (6.6x–26x fewer pixels!)
+      if (opts.denoise > (speedProfile === 'fast' ? 0.15 : 0.06)) {
+        const lumaS = (opts.denoise * (opts.mode === 'anime4k_b' ? 3.2 : 2.1)).toFixed(2);
+        const chromaS = (opts.denoise * (opts.mode === 'anime4k_b' ? 2.4 : 1.5)).toFixed(2);
+        const tempS = (opts.denoise * (opts.mode === 'anime4k_b' ? 4.0 : 2.6)).toFixed(2);
+        filters.push(`hqdn3d=${lumaS}:${chromaS}:${tempS}:${chromaS}`);
+      }
+
+      if (opts.mode === 'anime4k_a') {
+        filters.push('eq=contrast=1.03:saturation=1.04');
+        if (opts.lineWeight > 0.08) {
+          const amt = (0.25 + opts.lineWeight * 0.85).toFixed(2);
+          filters.push(`unsharp=3:3:${amt}:3:3:0.15`);
+        }
+      } else if (opts.mode === 'anime4k_c') {
+        filters.push('eq=contrast=1.05:saturation=1.06');
+        const amt = (0.45 + opts.lineWeight * 1.05).toFixed(2);
+        filters.push(`unsharp=3:3:${amt}:3:3:0.25`);
+      } else if (opts.mode === 'realesrgan_crisp' && opts.sharpness > 0.15) {
+        filters.push(`unsharp=3:3:${(0.25 + opts.sharpness * 0.45).toFixed(2)}:3:3:0.1`);
+      }
+
+      // Hardware CUDA VRAM Scaling path when NVIDIA NVENC + scale_cuda are verified
+      if (allowCudaScale && opts.mode !== 'pixel_hqx') {
+        const cudaCas = Math.min(1, Number(casStrength) + (opts.mode === 'anime4k_c' ? 0.12 : 0)).toFixed(2);
+        if (opts.sharpness > 0.05) {
+          filters.push(`cas=strength=${cudaCas}`);
+        }
+        const cudaScaleExpr =
+          opts.scale === '2x'
+            ? "w='trunc(iw*2/2)*2':h='trunc(ih*2/2)*2'"
+            : opts.scale === '1080p'
+              ? 'w=-2:h=1080'
+              : 'w=-2:h=2160';
+        filters.push(`format=nv12,hwupload_cuda,scale_cuda=${cudaScaleExpr}:interp_algo=lanczos`);
+        return filters;
+      }
+
+      // Fast SIMD Scaling
+      if (opts.mode === 'pixel_hqx') {
+        filters.push('hqx=2');
+        if (opts.scale !== '2x') filters.push(`scale=${scaleExpr}:flags=neighbor`);
+      } else if (opts.mode === 'anime4k_b') {
+        filters.push(`scale=${scaleExpr}:flags=spline`);
+      } else {
+        filters.push(`scale=${scaleExpr}:flags=${speedProfile === 'fast' ? 'bicubic' : 'lanczos'}`);
+      }
+
+      // Single-pass post-scale Contrast Adaptive Sharpening
+      if (opts.mode !== 'pixel_hqx') {
+        const postCas =
+          opts.mode === 'anime4k_c'
+            ? Math.min(1, Number(casStrength) + 0.15).toFixed(2)
+            : casStrength;
+        filters.push(`cas=strength=${postCas}`);
+        if (speedProfile === 'balanced' && opts.mode === 'anime4k_b') {
+          filters.push(`unsharp=3:3:${(0.2 + opts.sharpness * 0.35).toFixed(2)}:3:3:0.1`);
+        }
+      }
+
+      return filters;
+    };
+
+    const encoderPlan = buildVideoEncoderPlan(opts.codec, opts.crf, opts.gpuPreference, cachedGpuInfo, 'fast');
+    const canUseCudaScale =
+      Boolean(cachedGpuInfo.gpuFilters?.cudaScale) &&
+      encoderPlan.isHardware &&
+      encoderPlan.primaryLabel.includes('NVENC') &&
+      speedProfile !== 'quality' &&
+      opts.mode !== 'pixel_hqx';
+
+    const buildUpscaleArgs = (encArgs: string[], isHardwarePass: boolean): string[] => {
+      const useCudaThisPass = isHardwarePass && canUseCudaScale;
+      const filters = buildUpscaleFilterChain(useCudaThisPass);
+      const effectiveEncArgs = useCudaThisPass
+        ? encArgs.filter((arg, idx, arr) => arg !== '-pix_fmt' && arr[idx - 1] !== '-pix_fmt')
+        : encArgs;
+
+      return [
+        '-y',
+        '-threads', '0',
+        '-filter_threads', filterThreads,
+        '-i', file!.path,
+        '-vf', filters.join(','),
+        ...effectiveEncArgs,
+        '-c:a', 'aac',
+        '-b:a', '192k',
+        '-movflags', '+faststart',
+        outputPath,
+      ];
+    };
+
+    if (wantsAsyncJob(req)) {
+      const job = renderJobs.createJob(`Rendere Upscale (${encoderPlan.primaryLabel})…`);
+      job.status = 'running';
+      job.encoderUsed = encoderPlan.primaryLabel;
+      res.status(202).json(renderJobs.toPublicProgress(job));
+
+      void (async () => {
+        try {
+          const durationSec = await probeDurationQuick(resolvedFfprobeBin, file!.path);
+          const {encoderUsed} = await runFfmpegWithGpuFallback({
+            ffmpegBin: resolvedFfmpegBin,
+            buildArgs: buildUpscaleArgs,
+            plan: encoderPlan,
+            outputPath,
+            durationSec,
+            onProgress: (p) => {
+              job.progressPct = p.progressPct;
+              job.fps = p.fps;
+              job.speed = p.speed;
+              job.etaSec = p.etaSec;
+              job.elapsedSec = p.elapsedSec;
+              job.totalDurationSec = p.totalDurationSec;
+            },
+            onFallbackToCpu: (cpuLabel) => {
+              job.encoderUsed = `${cpuLabel} (Fallback)`;
+              job.phaseLabel = `GPU-Fallback aktiv (${cpuLabel})…`;
+            },
+            signal: job.abortController.signal,
+          });
+          const stat = await fsp.stat(outputPath);
+          job.outputPath = outputPath;
+          job.filename = outName;
+          job.outputSizeBytes = stat.size;
+          job.contentType = 'video/mp4';
+          job.encoderUsed = encoderUsed;
+          job.progressPct = 100;
+          job.phaseLabel = 'Fertig';
+          job.status = 'done';
+          job.finishedAt = Date.now();
+        } catch (err) {
+          await safeUnlink(outputPath);
+          if (job.status !== 'cancelled') {
+            job.status = 'error';
+            job.error = err instanceof Error ? err.message : 'Video-Upscaling fehlgeschlagen.';
+            job.finishedAt = Date.now();
+          }
+        } finally {
+          await file!.cleanup();
+        }
+      })();
+      return;
+    }
 
     try {
-      await runFfmpeg(args);
-      const outName = sanitizeDownloadFilename(`${path.basename(file.originalname, path.extname(file.originalname))}_${opts.mode}_${opts.scale}`, 'mp4');
+      const durationSec = await probeDurationQuick(resolvedFfprobeBin, file.path);
+      const {encoderUsed} = await runFfmpegWithGpuFallback({
+        ffmpegBin: resolvedFfmpegBin,
+        buildArgs: buildUpscaleArgs,
+        plan: encoderPlan,
+        outputPath,
+        durationSec,
+      });
       const stat = await fsp.stat(outputPath);
       res.setHeader('X-Output-Size', String(stat.size));
+      res.setHeader('X-Video-Encoder', encoderUsed);
       res.setHeader('Content-Disposition', `attachment; filename="${outName}"`);
       res.sendFile(outputPath, async () => {
-        await safeUnlink(file.path);
+        await file!.cleanup();
         await safeUnlink(outputPath);
       });
     } catch (err) {
-      await safeUnlink(file.path);
+      await file.cleanup();
       await safeUnlink(outputPath);
       res.status(500).json({error: err instanceof Error ? err.message : 'Video-Upscaling fehlgeschlagen.'});
     }
   });
 
-  // 7. Video Schnittstudio Renderer (Multi-clip cutting, transitions, aspect ratio, filter, ASS subtitles & popups)
-  app.post('/api/video/edit', upload.array('files', 20), async (req: Request, res: Response) => {
-    const uploadedFiles = (req.files as Express.Multer.File[] | undefined) || [];
+  // 7. Video Schnittstudio Renderer (Multi-clip cutting, transitions, aspect ratio, filter, ASS subtitles, GPU encoding)
+  app.post('/api/video/edit', optionalUploadArray('files', 40), async (req: Request, res: Response) => {
+    let uploadedFiles: ResolvedInputFile[] = [];
+    try {
+      uploadedFiles = resolveMultipleInputs(req);
+    } catch (err) {
+      res.status(400).json({error: err instanceof Error ? err.message : 'Hochgeladene Dateien ungültig.'});
+      return;
+    }
     const cleanupAll = async () => {
-      await Promise.all(uploadedFiles.map((f) => safeUnlink(f.path)));
+      await Promise.all(uploadedFiles.map((f) => f.cleanup()));
     };
 
     if (uploadedFiles.length === 0) {
@@ -2842,27 +3377,95 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
 
       filterParts.push(`[${currentV}]${postFilters.join(',')}[vout]`);
 
-      const args: string[] = ['-y'];
-      uploadedFiles.forEach((file) => {
-        args.push('-i', file.path);
-      });
-      args.push(
-        '-filter_complex', filterParts.join(';'),
-        '-map', '[vout]',
-        '-map', '[aout]',
-        '-c:v', 'libx264',
-        '-preset', 'fast',
-        '-crf', '20',
-        '-pix_fmt', 'yuv420p',
-        '-c:a', 'aac',
-        '-b:a', '192k',
-        '-movflags', '+faststart',
-        outputPath,
+      const encoderPlan = buildVideoEncoderPlan(
+        project.codec,
+        20,
+        project.gpuPreference,
+        cachedGpuInfo,
+        'fast',
       );
 
-      await runFfmpeg(args);
+      const buildEditArgs = (encArgs: string[]): string[] => {
+        const args: string[] = ['-y'];
+        uploadedFiles.forEach((file) => {
+          args.push('-i', file.path);
+        });
+        args.push(
+          '-filter_complex', filterParts.join(';'),
+          '-map', '[vout]',
+          '-map', '[aout]',
+          ...encArgs,
+          '-c:a', 'aac',
+          '-b:a', '192k',
+          '-movflags', '+faststart',
+          outputPath,
+        );
+        return args;
+      };
+
+      if (wantsAsyncJob(req)) {
+        const job = renderJobs.createJob(`Rendere MP4 (${encoderPlan.primaryLabel})…`);
+        job.status = 'running';
+        job.encoderUsed = encoderPlan.primaryLabel;
+        res.status(202).json(renderJobs.toPublicProgress(job));
+
+        void (async () => {
+          try {
+            const {encoderUsed} = await runFfmpegWithGpuFallback({
+              ffmpegBin: resolvedFfmpegBin,
+              buildArgs: buildEditArgs,
+              plan: encoderPlan,
+              outputPath,
+              durationSec: totalDuration,
+              onProgress: (p) => {
+                job.progressPct = p.progressPct;
+                job.fps = p.fps;
+                job.speed = p.speed;
+                job.etaSec = p.etaSec;
+                job.elapsedSec = p.elapsedSec;
+                job.totalDurationSec = p.totalDurationSec;
+              },
+              onFallbackToCpu: (cpuLabel) => {
+                job.encoderUsed = `${cpuLabel} (Fallback)`;
+                job.phaseLabel = `GPU-Fallback aktiv (${cpuLabel})…`;
+              },
+              signal: job.abortController.signal,
+            });
+            const stat = await fsp.stat(outputPath);
+            job.outputPath = outputPath;
+            job.filename = 'schnittstudio_export.mp4';
+            job.outputSizeBytes = stat.size;
+            job.contentType = 'video/mp4';
+            job.encoderUsed = encoderUsed;
+            job.progressPct = 100;
+            job.phaseLabel = 'Fertig';
+            job.status = 'done';
+            job.finishedAt = Date.now();
+          } catch (err) {
+            await safeUnlink(outputPath);
+            if (job.status !== 'cancelled') {
+              job.status = 'error';
+              job.error = err instanceof Error ? err.message : 'Video-Export fehlgeschlagen.';
+              job.finishedAt = Date.now();
+            }
+          } finally {
+            await cleanupAll();
+            await safeUnlink(assPath);
+          }
+        })();
+        return;
+      }
+
+      const {encoderUsed} = await runFfmpegWithGpuFallback({
+        ffmpegBin: resolvedFfmpegBin,
+        buildArgs: buildEditArgs,
+        plan: encoderPlan,
+        outputPath,
+        durationSec: totalDuration,
+      });
       const stat = await fsp.stat(outputPath);
       res.setHeader('X-Output-Size', String(stat.size));
+      res.setHeader('X-Video-Encoder', encoderUsed);
       res.setHeader('Content-Disposition', 'attachment; filename="schnittstudio_export.mp4"');
       res.sendFile(outputPath, async () => {
         await cleanupAll();
@@ -2984,6 +3587,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
 
   // Error handler for multer & unexpected errors
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const anyErr = err as {code?: string; status?: number; message?: string} | null;
+    if (anyErr?.code === 'LIMIT_FILE_SIZE' || anyErr?.status === 413) {
+      res.status(413).json({
+        error: 'Datei zu groß für Einzel-Upload. Chunked-Upload wird automatisch verwendet (bis 16 GB).',
+      });
+      return;
+    }
     const message = err instanceof Error ? err.message : 'Interner Serverfehler.';
     res.status(500).json({error: message});
   });
@@ -3013,9 +3623,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     const srv = app.listen(requestedPort, host, () => resolve(srv));
   });
 
+  // Disable request/header timeouts so large multi-GB chunked uploads and 4K renders never time out
+  server.requestTimeout = 0;
+  server.headersTimeout = 0;
+  server.keepAliveTimeout = 120_000;
+
   const addr = server.address();
   const boundPort = typeof addr === 'object' && addr ? addr.port : requestedPort;
-  console.log(`VS Command Center listening on http://${host}:${boundPort}`);
+  console.log(`VS Command Center listening on http://${host}:${boundPort} [GPU: ${cachedGpuInfo.activeLabel}]`);
 
   return {
     port: boundPort,

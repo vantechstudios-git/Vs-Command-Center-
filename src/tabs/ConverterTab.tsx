@@ -1,9 +1,11 @@
-import React, {useState} from 'react';
+import React, {useRef, useState} from 'react';
 import {Download, Film, Music, Play, Trash2, ArrowRight, Check, AlertCircle, Loader2} from 'lucide-react';
 import {FileDropzone} from '../components/FileDropzone';
+import {GpuEncoderSelect} from '../components/GpuEncoderSelect';
+import {TaskProgressBar} from '../components/TaskProgressBar';
 import {commandAdapter} from '../core/runtimeAdapter';
-import type {MediaConvertOptions, MediaProbeInfo, MediaTargetFormat} from '../shared/types';
-import {formatBytes, formatDuration, triggerBlobDownload} from '../utils/formatters';
+import type {MediaConvertOptions, MediaProbeInfo, MediaTargetFormat, TransferProgress} from '../shared/types';
+import {formatBytes, formatDuration, triggerResultDownload} from '../utils/formatters';
 
 interface ConverterQueueItem {
   id: string;
@@ -11,12 +13,16 @@ interface ConverterQueueItem {
   probe?: MediaProbeInfo;
   probing: boolean;
   status: 'idle' | 'converting' | 'done' | 'error';
+  progress?: TransferProgress;
   error?: string;
   result?: {
     blob: Blob;
     filename: string;
     outputSizeBytes: number;
     previewUrl: string;
+    downloadUrl?: string;
+    encoderUsed?: string;
+    isObjectUrl: boolean;
   };
 }
 
@@ -39,9 +45,13 @@ export function ConverterTab() {
     resolution: 'original',
     crf: 22,
     stripAudio: false,
+    gpuPreference: 'auto',
   });
   const [activePreviewId, setActivePreviewId] = useState<string | null>(null);
   const [batchRunning, setBatchRunning] = useState(false);
+  const [batchInfo, setBatchInfo] = useState<{index: number; total: number} | null>(null);
+  const abortMapRef = useRef<Map<string, AbortController>>(new Map());
+  const batchCancelRef = useRef(false);
 
   const isAudioTarget = AUDIO_FORMATS.includes(options.targetFormat);
 
@@ -69,28 +79,64 @@ export function ConverterTab() {
     });
   };
 
+  const cancelSingle = (id: string) => {
+    abortMapRef.current.get(id)?.abort();
+    const item = items.find((it) => it.id === id);
+    if (item?.progress?.jobId) {
+      void commandAdapter.cancelRenderJob(item.progress.jobId);
+    }
+  };
+
   const convertSingle = async (id: string) => {
     const target = items.find((it) => it.id === id);
     if (!target) return;
 
+    const ac = new AbortController();
+    abortMapRef.current.set(id, ac);
+
     setItems((prev) =>
-      prev.map((it) => (it.id === id ? {...it, status: 'converting', error: undefined} : it)),
+      prev.map((it) =>
+        it.id === id
+          ? {
+              ...it,
+              status: 'converting',
+              progress: {phase: 'uploading', pct: 0, label: `Starte ${it.file.name}…`},
+              error: undefined,
+            }
+          : it,
+      ),
     );
 
     try {
-      const res = await commandAdapter.convertMedia(target.file, options);
-      const previewUrl = URL.createObjectURL(res.blob);
+      const res = await commandAdapter.convertMedia(
+        target.file,
+        options,
+        (p) => {
+          setItems((prev) =>
+            prev.map((it) => (it.id === id ? {...it, progress: p} : it)),
+          );
+        },
+        ac.signal,
+      );
+      const useStreamPreview = Boolean(res.downloadUrl && res.blob.size === 0);
+      const previewUrl = useStreamPreview
+        ? `${res.downloadUrl}?inline=1`
+        : URL.createObjectURL(res.blob);
       setItems((prev) =>
         prev.map((it) =>
           it.id === id
             ? {
                 ...it,
                 status: 'done',
+                progress: undefined,
                 result: {
                   blob: res.blob,
                   filename: res.filename,
                   outputSizeBytes: res.outputSizeBytes,
                   previewUrl,
+                  downloadUrl: res.downloadUrl,
+                  encoderUsed: res.encoderUsed,
+                  isObjectUrl: !useStreamPreview,
                 },
               }
             : it,
@@ -104,29 +150,44 @@ export function ConverterTab() {
             ? {
                 ...it,
                 status: 'error',
+                progress: undefined,
                 error: err instanceof Error ? err.message : 'Konvertierung fehlgeschlagen',
               }
             : it,
         ),
       );
+    } finally {
+      abortMapRef.current.delete(id);
     }
   };
 
   const convertAll = async () => {
     if (batchRunning) return;
+    batchCancelRef.current = false;
     setBatchRunning(true);
-    for (const item of items) {
-      if (item.status !== 'converting') {
-        await convertSingle(item.id);
-      }
+    const pending = items.filter((it) => it.status !== 'converting');
+    for (let i = 0; i < pending.length; i++) {
+      if (batchCancelRef.current) break;
+      setBatchInfo({index: i + 1, total: pending.length});
+      await convertSingle(pending[i].id);
     }
+    setBatchInfo(null);
     setBatchRunning(false);
+  };
+
+  const cancelBatch = () => {
+    batchCancelRef.current = true;
+    for (const ac of abortMapRef.current.values()) {
+      ac.abort();
+    }
   };
 
   const removeItem = (id: string) => {
     setItems((prev) => {
       const target = prev.find((it) => it.id === id);
-      if (target?.result?.previewUrl) URL.revokeObjectURL(target.result.previewUrl);
+      if (target?.result?.isObjectUrl && target.result.previewUrl) {
+        URL.revokeObjectURL(target.result.previewUrl);
+      }
       return prev.filter((it) => it.id !== id);
     });
     if (activePreviewId === id) setActivePreviewId(null);
@@ -134,7 +195,9 @@ export function ConverterTab() {
 
   const clearAll = () => {
     items.forEach((it) => {
-      if (it.result?.previewUrl) URL.revokeObjectURL(it.result.previewUrl);
+      if (it.result?.isObjectUrl && it.result.previewUrl) {
+        URL.revokeObjectURL(it.result.previewUrl);
+      }
     });
     setItems([]);
     setActivePreviewId(null);
@@ -323,6 +386,13 @@ export function ConverterTab() {
                     className="h-4 w-4 accent-zinc-900 dark:accent-white"
                   />
                 </label>
+
+                {options.targetFormat !== 'webm' && (
+                  <GpuEncoderSelect
+                    value={options.gpuPreference || 'auto'}
+                    onChange={(gpuPreference) => setOptions((prev) => ({...prev, gpuPreference}))}
+                  />
+                )}
               </>
             )}
           </div>
@@ -335,16 +405,29 @@ export function ConverterTab() {
             multiple
             compact={items.length > 0}
             title="Video- oder Audiodateien hier ablegen"
-            subtitle="MP4, MKV, MOV, WebM, AVI, MP3, WAV, FLAC, M4A, OGG, OPUS · bis 500 MB"
+            subtitle="MP4, MKV, MOV, WebM, AVI, MP3, WAV, FLAC, M4A, OGG, OPUS · Chunked-Upload bis 16 GB"
             onFiles={handleAddFiles}
           />
 
           {items.length > 0 ? (
             <div className="overflow-hidden rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950/70">
-              <div className="border-b border-zinc-200 px-5 py-3.5 dark:border-zinc-800">
+              <div className="border-b border-zinc-200 px-5 py-3.5 dark:border-zinc-800 space-y-3">
                 <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
                   Warteschlange ({items.length})
                 </h3>
+                {batchRunning && batchInfo && (() => {
+                  const activeItem = items.find((it) => it.status === 'converting');
+                  const itemFrac = activeItem?.progress ? activeItem.progress.pct / 100 : 0;
+                  const overallPct = Math.round(((batchInfo.index - 1 + itemFrac) / Math.max(1, batchInfo.total)) * 100);
+                  return (
+                    <TaskProgressBar
+                      compact
+                      pct={overallPct}
+                      label={`Stapelverarbeitung: Datei ${batchInfo.index} von ${batchInfo.total}`}
+                      onCancel={cancelBatch}
+                    />
+                  );
+                })()}
               </div>
 
               <div className="divide-y divide-zinc-200 dark:divide-zinc-800">
@@ -355,11 +438,11 @@ export function ConverterTab() {
                       key={item.id}
                       className="flex flex-col gap-3 px-5 py-4 sm:flex-row sm:items-center sm:justify-between"
                     >
-                      <div className="flex min-w-0 items-start gap-3">
+                      <div className="flex min-w-0 flex-1 items-start gap-3">
                         <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-zinc-200 bg-zinc-50 text-zinc-700 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300">
                           {isVideoFile ? <Film className="h-4 w-4" /> : <Music className="h-4 w-4" />}
                         </div>
-                        <div className="min-w-0">
+                        <div className="min-w-0 flex-1">
                           <p className="truncate text-sm font-medium text-zinc-900 dark:text-zinc-100">
                             {item.file.name}
                           </p>
@@ -387,10 +470,20 @@ export function ConverterTab() {
                               </>
                             )}
                           </div>
+                          {item.status === 'converting' && item.progress && (
+                            <div className="mt-2 max-w-lg">
+                              <TaskProgressBar
+                                compact
+                                progress={item.progress}
+                                onCancel={() => cancelSingle(item.id)}
+                              />
+                            </div>
+                          )}
                           {item.status === 'done' && item.result && (
                             <p className="mt-1 flex items-center gap-1.5 font-mono text-xs text-zinc-900 dark:text-zinc-100">
                               <Check className="h-3.5 w-3.5" />
                               Fertig: {item.result.filename} · {formatBytes(item.result.outputSizeBytes)}
+                              {item.result.encoderUsed ? ` · ${item.result.encoderUsed}` : ''}
                             </p>
                           )}
                           {item.status === 'error' && item.error && (
@@ -415,9 +508,7 @@ export function ConverterTab() {
                             </button>
                             <button
                               type="button"
-                              onClick={() =>
-                                item.result && triggerBlobDownload(item.result.blob, item.result.filename)
-                              }
+                              onClick={() => item.result && triggerResultDownload(item.result)}
                               className="inline-flex items-center gap-1.5 rounded-md bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-zinc-800 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
                             >
                               <Download className="h-3.5 w-3.5" />
@@ -434,7 +525,7 @@ export function ConverterTab() {
                             {item.status === 'converting' ? (
                               <>
                                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                Konvertiere…
+                                {item.progress ? `${item.progress.pct}%` : 'Konvertiere…'}
                               </>
                             ) : (
                               <>
@@ -477,10 +568,7 @@ export function ConverterTab() {
                 </p>
                 <button
                   type="button"
-                  onClick={() =>
-                    previewItem.result &&
-                    triggerBlobDownload(previewItem.result.blob, previewItem.result.filename)
-                  }
+                  onClick={() => previewItem.result && triggerResultDownload(previewItem.result)}
                   className="text-xs font-medium text-zinc-600 underline-offset-4 hover:underline dark:text-zinc-300"
                 >
                   Datei herunterladen

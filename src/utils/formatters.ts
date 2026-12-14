@@ -36,3 +36,22 @@ export function triggerBlobDownload(blob: Blob, filename: string): void {
   document.body.removeChild(anchor);
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
+
+export function triggerResultDownload(result: {
+  blob?: Blob;
+  downloadUrl?: string;
+  filename: string;
+}): void {
+  if (result.downloadUrl) {
+    const anchor = document.createElement('a');
+    anchor.href = result.downloadUrl;
+    anchor.download = result.filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    return;
+  }
+  if (result.blob) {
+    triggerBlobDownload(result.blob, result.filename);
+  }
+}

@@ -4,11 +4,13 @@ import type {
   ImageConvertOptions,
   MediaConvertOptions,
   MediaProbeInfo,
+  RenderJobProgress,
   RuntimeTarget,
   TextureExportFormat,
   TextureFromImageOptions,
   TextureGenerateOptions,
   TextureGenerateResponse,
+  TransferProgress,
   VideoEditProjectPayload,
   VideoUpscaleOptions,
   YoutubeJobProgress,
@@ -20,6 +22,8 @@ export interface ProcessedFileResult {
   blob: Blob;
   filename: string;
   outputSizeBytes: number;
+  downloadUrl?: string;
+  encoderUsed?: string;
 }
 
 export interface YoutubeJobStartRequest {
@@ -34,10 +38,17 @@ export interface CommandCenterAdapter {
   readonly runtime: RuntimeTarget;
   getCapabilities(): Promise<EngineCapabilities>;
   probeMedia(file: File): Promise<MediaProbeInfo>;
-  convertMedia(file: File, options: MediaConvertOptions): Promise<ProcessedFileResult>;
+  convertMedia(
+    file: File,
+    options: MediaConvertOptions,
+    onProgress?: (p: TransferProgress) => void,
+    signal?: AbortSignal,
+  ): Promise<ProcessedFileResult>;
   processAudio(
     file: File,
     options: AudioProcessOptions & {durationSec: number},
+    onProgress?: (p: TransferProgress) => void,
+    signal?: AbortSignal,
   ): Promise<ProcessedFileResult>;
   convertImage(file: File, options: ImageConvertOptions): Promise<ProcessedFileResult>;
   fetchYoutubeInfo(url: string): Promise<YoutubeVideoInfo>;
@@ -45,14 +56,25 @@ export interface CommandCenterAdapter {
   startYoutubeJob(req: YoutubeJobStartRequest): Promise<YoutubeJobProgress>;
   getYoutubeJobStatus(jobId: string): Promise<YoutubeJobProgress>;
   cancelYoutubeJob(jobId: string): Promise<void>;
+  cancelRenderJob(jobId: string): Promise<void>;
   downloadYoutubeJobFile(
     jobId: string,
     onProgress?: (loadedBytes: number, totalBytes: number) => void,
     signal?: AbortSignal,
   ): Promise<ProcessedFileResult>;
   getYoutubeDownloadUrl(url: string, mode: 'video' | 'mp3', itag?: number, mux?: boolean): string;
-  upscaleVideo(file: File, options: VideoUpscaleOptions): Promise<ProcessedFileResult>;
-  renderVideoProject(files: File[], project: VideoEditProjectPayload): Promise<ProcessedFileResult>;
+  upscaleVideo(
+    file: File,
+    options: VideoUpscaleOptions,
+    onProgress?: (p: TransferProgress) => void,
+    signal?: AbortSignal,
+  ): Promise<ProcessedFileResult>;
+  renderVideoProject(
+    files: File[],
+    project: VideoEditProjectPayload,
+    onProgress?: (p: TransferProgress) => void,
+    signal?: AbortSignal,
+  ): Promise<ProcessedFileResult>;
   generateTexture(options: TextureGenerateOptions): Promise<TextureGenerateResponse>;
   convertImageToSeamlessTexture(
     file: File,
@@ -66,6 +88,9 @@ export interface CommandCenterAdapter {
   ): Promise<ProcessedFileResult>;
 }
 
+const DIRECT_MULTIPART_THRESHOLD_BYTES = 6 * 1024 * 1024; // 6 MiB — anything larger uses 8 MiB chunked upload
+const INLINE_BLOB_PREVIEW_MAX_BYTES = 45 * 1024 * 1024; // 45 MiB — larger outputs stream straight via downloadUrl
+
 function parseFilenameFromDisposition(header: string | null, fallback: string): string {
   if (!header) return fallback;
   const match = header.match(/filename="([^"]+)"/i);
@@ -73,6 +98,9 @@ function parseFilenameFromDisposition(header: string | null, fallback: string): 
 }
 
 async function parseErrorResponse(res: Response, fallback: string): Promise<string> {
+  if (res.status === 413) {
+    return 'Anfrage überschreitet das Server-Limit. Nutze den automatischen Chunked-Upload.';
+  }
   try {
     const data = (await res.json()) as {error?: string};
     return data.error || fallback;
@@ -81,8 +109,174 @@ async function parseErrorResponse(res: Response, fallback: string): Promise<stri
   }
 }
 
+async function sleep(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export class WebExpressAdapter implements CommandCenterAdapter {
   readonly runtime: RuntimeTarget = 'web-express';
+
+  private async uploadFileChunked(
+    file: File,
+    onBytes?: (loaded: number, total: number) => void,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    if (signal?.aborted) {
+      throw new Error('Vorgang abgebrochen.');
+    }
+    const initRes = await fetch('/api/uploads/init', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        filename: file.name,
+        totalSize: file.size,
+        mimeType: file.type || 'application/octet-stream',
+      }),
+      signal,
+    });
+    if (!initRes.ok) {
+      throw new Error(await parseErrorResponse(initRes, 'Chunked-Upload konnte nicht gestartet werden'));
+    }
+    const {uploadId, chunkSize} = (await initRes.json()) as {
+      uploadId: string;
+      chunkSize: number;
+    };
+
+    const step = Math.max(1024 * 1024, Math.min(chunkSize || 8 * 1024 * 1024, 16 * 1024 * 1024));
+    let offset = 0;
+
+    try {
+      while (offset < file.size) {
+        if (signal?.aborted) {
+          throw new Error('Vorgang abgebrochen.');
+        }
+        const end = Math.min(file.size, offset + step);
+        const slice = file.slice(offset, end);
+
+        let uploaded = false;
+        let lastErr: Error | null = null;
+        for (let attempt = 0; attempt < 3 && !uploaded; attempt++) {
+          try {
+            const putRes = await fetch(
+              `/api/uploads/${encodeURIComponent(uploadId)}/chunk?offset=${offset}`,
+              {
+                method: 'PUT',
+                headers: {'Content-Type': 'application/octet-stream'},
+                body: slice,
+                signal,
+              },
+            );
+            if (!putRes.ok) {
+              throw new Error(await parseErrorResponse(putRes, 'Upload-Chunk fehlgeschlagen'));
+            }
+            uploaded = true;
+          } catch (err) {
+            if (signal?.aborted) throw new Error('Vorgang abgebrochen.');
+            lastErr = err instanceof Error ? err : new Error('Netzwerkfehler beim Upload');
+            if (attempt < 2) await sleep(500 * (attempt + 1));
+          }
+        }
+        if (!uploaded) {
+          throw lastErr || new Error('Chunk-Upload fehlgeschlagen');
+        }
+
+        offset = end;
+        onBytes?.(offset, file.size);
+      }
+
+      const compRes = await fetch(`/api/uploads/${encodeURIComponent(uploadId)}/complete`, {
+        method: 'POST',
+        signal,
+      });
+      if (!compRes.ok) {
+        throw new Error(await parseErrorResponse(compRes, 'Upload-Abschluss fehlgeschlagen'));
+      }
+      return uploadId;
+    } catch (err) {
+      await fetch(`/api/uploads/${encodeURIComponent(uploadId)}`, {method: 'DELETE'}).catch(() => undefined);
+      throw err;
+    }
+  }
+
+  async cancelRenderJob(jobId: string): Promise<void> {
+    await fetch(`/api/render-jobs/${encodeURIComponent(jobId)}`, {method: 'DELETE'}).catch(() => undefined);
+  }
+
+  private async awaitRenderJob(
+    initialJob: RenderJobProgress,
+    fallbackFilename: string,
+    onProgress?: (p: TransferProgress) => void,
+    fetchSmallBlob = false,
+    signal?: AbortSignal,
+  ): Promise<ProcessedFileResult> {
+    let job = initialJob;
+    while (job.status === 'queued' || job.status === 'running') {
+      if (signal?.aborted) {
+        void this.cancelRenderJob(job.jobId);
+        throw new Error('Vorgang abgebrochen.');
+      }
+      const encPart = job.encoderUsed ? ` [${job.encoderUsed}]` : '';
+      onProgress?.({
+        phase: 'processing',
+        pct: Math.max(1, Math.min(99, job.progressPct || 1)),
+        label: `${job.phaseLabel || 'Rendere…'}${encPart}`,
+        jobId: job.jobId,
+        encoderUsed: job.encoderUsed,
+        fps: job.fps,
+        speed: job.speed,
+        etaSec: job.etaSec,
+        elapsedSec: job.elapsedSec,
+      });
+      await sleep(450);
+      if (signal?.aborted) {
+        void this.cancelRenderJob(job.jobId);
+        throw new Error('Vorgang abgebrochen.');
+      }
+      const pollRes = await fetch(`/api/render-jobs/${encodeURIComponent(job.jobId)}`, {signal});
+      if (!pollRes.ok) {
+        throw new Error(await parseErrorResponse(pollRes, 'Render-Status konnte nicht geladen werden'));
+      }
+      job = (await pollRes.json()) as RenderJobProgress;
+    }
+
+    if (job.status !== 'done' || !job.downloadUrl) {
+      throw new Error(job.error || 'Render-Vorgang fehlgeschlagen.');
+    }
+
+    const filename = job.filename || fallbackFilename;
+    const outputSizeBytes = job.outputSizeBytes || 0;
+    const downloadUrl = job.downloadUrl;
+
+    onProgress?.({
+      phase: 'downloading',
+      pct: 100,
+      label: `Fertig (${job.encoderUsed || 'Encoder'})`,
+      jobId: job.jobId,
+      encoderUsed: job.encoderUsed,
+    });
+
+    if (fetchSmallBlob && outputSizeBytes > 0 && outputSizeBytes <= INLINE_BLOB_PREVIEW_MAX_BYTES) {
+      const fileRes = await fetch(downloadUrl, {signal});
+      if (fileRes.ok) {
+        const blob = await fileRes.blob();
+        return {
+          blob,
+          filename,
+          outputSizeBytes: outputSizeBytes || blob.size,
+          downloadUrl,
+          encoderUsed: job.encoderUsed,
+        };
+      }
+    }
+
+    return {
+      blob: new Blob([], {type: 'application/octet-stream'}),
+      filename,
+      outputSizeBytes,
+      downloadUrl,
+      encoderUsed: job.encoderUsed,
+    };
+  }
 
   async getCapabilities(): Promise<EngineCapabilities> {
     const res = await fetch('/api/health');
@@ -93,56 +287,92 @@ export class WebExpressAdapter implements CommandCenterAdapter {
   }
 
   async probeMedia(file: File): Promise<MediaProbeInfo> {
-    const form = new FormData();
-    form.append('file', file);
-    const res = await fetch('/api/media/probe', {method: 'POST', body: form});
+    if (file.size <= DIRECT_MULTIPART_THRESHOLD_BYTES) {
+      const form = new FormData();
+      form.append('file', file);
+      const res = await fetch('/api/media/probe', {method: 'POST', body: form});
+      if (!res.ok) {
+        throw new Error(await parseErrorResponse(res, 'Medienanalyse fehlgeschlagen'));
+      }
+      return (await res.json()) as MediaProbeInfo;
+    }
+
+    const uploadId = await this.uploadFileChunked(file);
+    const res = await fetch('/api/media/probe', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({uploadId}),
+    });
     if (!res.ok) {
       throw new Error(await parseErrorResponse(res, 'Medienanalyse fehlgeschlagen'));
     }
     return (await res.json()) as MediaProbeInfo;
   }
 
-  async convertMedia(file: File, options: MediaConvertOptions): Promise<ProcessedFileResult> {
-    const form = new FormData();
-    form.append('file', file);
-    form.append('targetFormat', options.targetFormat);
-    form.append('audioBitrate', options.audioBitrate);
-    form.append('resolution', options.resolution);
-    form.append('crf', String(options.crf));
-    form.append('stripAudio', String(options.stripAudio));
+  async convertMedia(
+    file: File,
+    options: MediaConvertOptions,
+    onProgress?: (p: TransferProgress) => void,
+    signal?: AbortSignal,
+  ): Promise<ProcessedFileResult> {
+    onProgress?.({phase: 'uploading', pct: 0, label: `Lade ${file.name} hoch…`});
+    const uploadId = await this.uploadFileChunked(
+      file,
+      (loaded, total) => {
+        const pct = total > 0 ? Math.round((loaded / total) * 100) : 0;
+        onProgress?.({phase: 'uploading', pct, label: `Upload ${pct}%…`});
+      },
+      signal,
+    );
 
-    const res = await fetch('/api/media/convert', {method: 'POST', body: form});
+    const res = await fetch('/api/media/convert?async=1', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        uploadId,
+        targetFormat: options.targetFormat,
+        audioBitrate: options.audioBitrate,
+        resolution: options.resolution,
+        crf: options.crf,
+        stripAudio: options.stripAudio,
+        gpuPreference: options.gpuPreference || 'auto',
+      }),
+      signal,
+    });
     if (!res.ok) {
       throw new Error(await parseErrorResponse(res, 'Konvertierung fehlgeschlagen'));
     }
-    const blob = await res.blob();
-    const filename = parseFilenameFromDisposition(
-      res.headers.get('Content-Disposition'),
-      `converted.${options.targetFormat}`,
-    );
-    const headerSize = Number(res.headers.get('X-Output-Size') || blob.size);
-    return {blob, filename, outputSizeBytes: headerSize};
+    const initialJob = (await res.json()) as RenderJobProgress;
+    return this.awaitRenderJob(initialJob, `converted.${options.targetFormat}`, onProgress, true, signal);
   }
 
   async processAudio(
     file: File,
     options: AudioProcessOptions & {durationSec: number},
+    onProgress?: (p: TransferProgress) => void,
+    signal?: AbortSignal,
   ): Promise<ProcessedFileResult> {
-    const form = new FormData();
-    form.append('file', file);
-    form.append('options', JSON.stringify(options));
+    onProgress?.({phase: 'uploading', pct: 0, label: `Lade ${file.name} hoch…`});
+    const uploadId = await this.uploadFileChunked(
+      file,
+      (loaded, total) => {
+        const pct = total > 0 ? Math.round((loaded / total) * 100) : 0;
+        onProgress?.({phase: 'uploading', pct, label: `Upload ${pct}%…`});
+      },
+      signal,
+    );
 
-    const res = await fetch('/api/audio/process', {method: 'POST', body: form});
+    const res = await fetch('/api/audio/process?async=1', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({uploadId, options}),
+      signal,
+    });
     if (!res.ok) {
       throw new Error(await parseErrorResponse(res, 'Audio-Export fehlgeschlagen'));
     }
-    const blob = await res.blob();
-    const filename = parseFilenameFromDisposition(
-      res.headers.get('Content-Disposition'),
-      `mastered.${options.outputFormat}`,
-    );
-    const headerSize = Number(res.headers.get('X-Output-Size') || blob.size);
-    return {blob, filename, outputSizeBytes: headerSize};
+    const initialJob = (await res.json()) as RenderJobProgress;
+    return this.awaitRenderJob(initialJob, `mastered.${options.outputFormat}`, onProgress, false, signal);
   }
 
   async convertImage(file: File, options: ImageConvertOptions): Promise<ProcessedFileResult> {
@@ -264,49 +494,112 @@ export class WebExpressAdapter implements CommandCenterAdapter {
     return `/api/youtube/download?${params.toString()}`;
   }
 
-  async upscaleVideo(file: File, options: VideoUpscaleOptions): Promise<ProcessedFileResult> {
-    const form = new FormData();
-    form.append('file', file);
-    form.append('mode', options.mode);
-    form.append('scale', options.scale);
-    form.append('sharpness', String(options.sharpness));
-    form.append('denoise', String(options.denoise));
-    form.append('lineWeight', String(options.lineWeight));
-    form.append('codec', options.codec);
-    form.append('crf', String(options.crf));
+  async upscaleVideo(
+    file: File,
+    options: VideoUpscaleOptions,
+    onProgress?: (p: TransferProgress) => void,
+    signal?: AbortSignal,
+  ): Promise<ProcessedFileResult> {
+    onProgress?.({phase: 'uploading', pct: 0, label: `Lade ${file.name} hoch…`});
+    const uploadId = await this.uploadFileChunked(
+      file,
+      (loaded, total) => {
+        const pct = total > 0 ? Math.round((loaded / total) * 100) : 0;
+        onProgress?.({phase: 'uploading', pct, label: `Upload ${pct}%…`});
+      },
+      signal,
+    );
 
-    const res = await fetch('/api/video/upscale', {method: 'POST', body: form});
+    const res = await fetch('/api/video/upscale?async=1', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        uploadId,
+        mode: options.mode,
+        scale: options.scale,
+        sharpness: options.sharpness,
+        denoise: options.denoise,
+        lineWeight: options.lineWeight,
+        codec: options.codec,
+        crf: options.crf,
+        gpuPreference: options.gpuPreference || 'auto',
+        speedProfile: options.speedProfile || 'fast',
+      }),
+      signal,
+    });
     if (!res.ok) {
       throw new Error(await parseErrorResponse(res, 'Video-Upscaling fehlgeschlagen'));
     }
-    const blob = await res.blob();
-    const filename = parseFilenameFromDisposition(
-      res.headers.get('Content-Disposition'),
-      `upscaled_${options.scale}.mp4`,
-    );
-    const headerSize = Number(res.headers.get('X-Output-Size') || blob.size);
-    return {blob, filename, outputSizeBytes: headerSize};
+    const initialJob = (await res.json()) as RenderJobProgress;
+    return this.awaitRenderJob(initialJob, `upscaled_${options.scale}.mp4`, onProgress, false, signal);
   }
 
   async renderVideoProject(
     files: File[],
     project: VideoEditProjectPayload,
+    onProgress?: (p: TransferProgress) => void,
+    signal?: AbortSignal,
   ): Promise<ProcessedFileResult> {
-    const form = new FormData();
-    files.forEach((f) => form.append('files', f));
-    form.append('project', JSON.stringify(project));
+    // Only upload files actually referenced by clips or audioClips, and remap fileIndex cleanly!
+    const usedIndices = new Set<number>();
+    project.clips.forEach((c) => usedIndices.add(c.fileIndex));
+    project.audioClips.forEach((c) => usedIndices.add(c.fileIndex));
+    const orderedOrigIndices = Array.from(usedIndices)
+      .filter((idx) => idx >= 0 && idx < files.length)
+      .sort((a, b) => a - b);
 
-    const res = await fetch('/api/video/edit', {method: 'POST', body: form});
+    const indexRemap = new Map<number, number>();
+    const filesToUpload: File[] = [];
+    orderedOrigIndices.forEach((origIdx, newIdx) => {
+      indexRemap.set(origIdx, newIdx);
+      filesToUpload.push(files[origIdx]);
+    });
+
+    const totalUploadBytes = filesToUpload.reduce((acc, f) => acc + f.size, 0);
+    let completedBytes = 0;
+    const uploadIds: string[] = [];
+
+    for (let i = 0; i < filesToUpload.length; i++) {
+      const f = filesToUpload[i];
+      onProgress?.({
+        phase: 'uploading',
+        pct: totalUploadBytes > 0 ? Math.round((completedBytes / totalUploadBytes) * 100) : 0,
+        label: `Lade Clip ${i + 1}/${filesToUpload.length} hoch…`,
+      });
+      const id = await this.uploadFileChunked(
+        f,
+        (loaded) => {
+          const overall = completedBytes + loaded;
+          const pct = totalUploadBytes > 0 ? Math.round((overall / totalUploadBytes) * 100) : 0;
+          onProgress?.({
+            phase: 'uploading',
+            pct,
+            label: `Lade Clip ${i + 1}/${filesToUpload.length} hoch (${pct}%)…`,
+          });
+        },
+        signal,
+      );
+      completedBytes += f.size;
+      uploadIds.push(id);
+    }
+
+    const remappedProject: VideoEditProjectPayload = {
+      ...project,
+      clips: project.clips.map((c) => ({...c, fileIndex: indexRemap.get(c.fileIndex) ?? 0})),
+      audioClips: project.audioClips.map((c) => ({...c, fileIndex: indexRemap.get(c.fileIndex) ?? 0})),
+    };
+
+    const res = await fetch('/api/video/edit?async=1', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({uploadIds, project: remappedProject}),
+      signal,
+    });
     if (!res.ok) {
       throw new Error(await parseErrorResponse(res, 'Video-Export fehlgeschlagen'));
     }
-    const blob = await res.blob();
-    const filename = parseFilenameFromDisposition(
-      res.headers.get('Content-Disposition'),
-      'schnittstudio_export.mp4',
-    );
-    const headerSize = Number(res.headers.get('X-Output-Size') || blob.size);
-    return {blob, filename, outputSizeBytes: headerSize};
+    const initialJob = (await res.json()) as RenderJobProgress;
+    return this.awaitRenderJob(initialJob, 'schnittstudio_export.mp4', onProgress, false, signal);
   }
 
   async generateTexture(options: TextureGenerateOptions): Promise<TextureGenerateResponse> {

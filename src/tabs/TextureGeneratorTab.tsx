@@ -20,6 +20,7 @@ import {
   Sliders,
   FolderOpen,
 } from 'lucide-react';
+import {TaskProgressBar} from '../components/TaskProgressBar';
 import {commandAdapter} from '../core/runtimeAdapter';
 import type {
   TextureExportFormat,
@@ -771,6 +772,18 @@ export function TextureGeneratorTab({onOpen3DStudio}: TextureGeneratorTabProps) 
                 ? 'Bild als Seamless-Textur verarbeiten'
                 : 'Textur + Normal/Roughness generieren'}
           </button>
+
+          {loading && (
+            <TaskProgressBar
+              indeterminate
+              compact
+              label={
+                sourceMode === 'image'
+                  ? `Berechne ${resolution}×${resolution} Seamless-Textur & PBR-Maps…`
+                  : `Synthetisiere ${resolution}×${resolution} Textur + Normal/Roughness…`
+              }
+            />
+          )}
         </section>
 
         {/* Right Preview, Seam Check & Export Actions */}
@@ -971,6 +984,14 @@ export function TextureGeneratorTab({onOpen3DStudio}: TextureGeneratorTabProps) 
                 </button>
               </div>
             </div>
+
+            {exporting && (
+              <TaskProgressBar
+                indeterminate
+                compact
+                label="Exportiere Textur-Datei…"
+              />
+            )}
           </div>
 
           {/* Texture Lager (Browser IndexedDB — Desktop Folder Ready for Tauri / Electron) */}

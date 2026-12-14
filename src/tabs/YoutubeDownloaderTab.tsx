@@ -19,6 +19,7 @@ import {
   Clock,
   RotateCcw,
 } from 'lucide-react';
+import {TaskProgressBar} from '../components/TaskProgressBar';
 import {commandAdapter} from '../core/runtimeAdapter';
 import type {
   YoutubeJobStatus,
@@ -523,6 +524,19 @@ export function YoutubeDownloaderTab() {
             {loading ? 'Analysiere…' : 'Laden'}
           </button>
         </div>
+
+        {loading && (
+          <TaskProgressBar
+            indeterminate
+            compact
+            className="mt-3"
+            label={
+              lookupMode === 'playlist'
+                ? 'Lade Playlist-Metadaten von YouTube…'
+                : 'Analysiere YouTube-Link & verfügbare Formate…'
+            }
+          />
+        )}
 
         {info && hasAnyListParam(url) && (
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-200 bg-zinc-50 px-3.5 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-900/60">

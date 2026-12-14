@@ -10,10 +10,18 @@ import {
   Columns,
 } from 'lucide-react';
 import {FileDropzone} from '../components/FileDropzone';
+import {GpuEncoderSelect} from '../components/GpuEncoderSelect';
+import {TaskProgressBar} from '../components/TaskProgressBar';
 import {commandAdapter} from '../core/runtimeAdapter';
-import type {UpscaleMode, UpscaleScale, VideoUpscaleOptions} from '../shared/types';
+import type {
+  TransferProgress,
+  UpscaleMode,
+  UpscaleScale,
+  UpscaleSpeedProfile,
+  VideoUpscaleOptions,
+} from '../shared/types';
 import {createAnime4KRenderer, type Anime4KRenderer} from '../utils/anime4kShader';
-import {formatBytes, triggerBlobDownload} from '../utils/formatters';
+import {formatBytes, triggerResultDownload} from '../utils/formatters';
 
 const UPSCALE_MODES: Array<{id: UpscaleMode; title: string; desc: string}> = [
   {
@@ -58,9 +66,13 @@ export function VideoUpscalerTab() {
     lineWeight: 0.5,
     codec: 'h264',
     crf: 18,
+    gpuPreference: 'auto',
+    speedProfile: 'fast',
   });
 
   const [exporting, setExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState<TransferProgress | null>(null);
+  const [demoProgress, setDemoProgress] = useState<TransferProgress | null>(null);
   const [exportStatus, setExportStatus] = useState<{ok: boolean; msg: string} | null>(null);
   const [webglUnsupported, setWebglUnsupported] = useState(false);
 
@@ -68,6 +80,7 @@ export function VideoUpscalerTab() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rendererRef = useRef<Anime4KRenderer | null>(null);
   const rafRef = useRef<number | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
   const optionsRef = useRef(options);
   const splitRef = useRef(splitPos);
 
@@ -138,14 +151,25 @@ export function VideoUpscalerTab() {
 
   const handleExportUpscale = async () => {
     if (!file) return;
+    exportAbortRef.current?.abort();
+    const ac = new AbortController();
+    exportAbortRef.current = ac;
+
     setExporting(true);
+    setExportProgress({phase: 'uploading', pct: 0, label: `Starte Upload (${file.name})…`});
     setExportStatus(null);
     try {
-      const res = await commandAdapter.upscaleVideo(file, options);
-      triggerBlobDownload(res.blob, res.filename);
+      const res = await commandAdapter.upscaleVideo(
+        file,
+        options,
+        (p) => setExportProgress(p),
+        ac.signal,
+      );
+      triggerResultDownload(res);
+      const encTag = res.encoderUsed ? ` · ${res.encoderUsed}` : '';
       setExportStatus({
         ok: true,
-        msg: `Fertig: ${res.filename} (${formatBytes(res.outputSizeBytes)})`,
+        msg: `Fertig: ${res.filename} (${formatBytes(res.outputSizeBytes)}${encTag})`,
       });
     } catch (err) {
       setExportStatus({
@@ -153,7 +177,16 @@ export function VideoUpscalerTab() {
         msg: err instanceof Error ? err.message : 'Upscaling fehlgeschlagen',
       });
     } finally {
+      exportAbortRef.current = null;
       setExporting(false);
+      setExportProgress(null);
+    }
+  };
+
+  const handleCancelUpscale = () => {
+    exportAbortRef.current?.abort();
+    if (exportProgress?.jobId) {
+      void commandAdapter.cancelRenderJob(exportProgress.jobId);
     }
   };
 
@@ -314,6 +347,42 @@ export function VideoUpscalerTab() {
             />
           </div>
         </div>
+
+        <div>
+          <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
+            Filter-Geschwindigkeit
+          </label>
+          <div className="mt-1.5 grid grid-cols-3 gap-1.5">
+            {(
+              [
+                {id: 'fast' as UpscaleSpeedProfile, label: 'Schnell'},
+                {id: 'balanced' as UpscaleSpeedProfile, label: 'Ausgewogen'},
+                {id: 'quality' as UpscaleSpeedProfile, label: 'Ultra Detail'},
+              ]
+            ).map((sp) => (
+              <button
+                key={sp.id}
+                type="button"
+                onClick={() => setOptions((prev) => ({...prev, speedProfile: sp.id}))}
+                className={`rounded-md border py-1.5 text-[11px] font-medium transition-colors ${
+                  (options.speedProfile || 'fast') === sp.id
+                    ? 'border-zinc-900 bg-zinc-900 text-white dark:border-white dark:bg-white dark:text-zinc-950'
+                    : 'border-zinc-200 text-zinc-700 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900'
+                }`}
+              >
+                {sp.label}
+              </button>
+            ))}
+          </div>
+          <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+            Schnell nutzt Pre-Scale-Filter & GPU-Scaling für maximale FPS; Ultra Detail nutzt zeitlichen CPU-Denoiser.
+          </p>
+        </div>
+
+        <GpuEncoderSelect
+          value={options.gpuPreference || 'auto'}
+          onChange={(gpuPreference) => setOptions((prev) => ({...prev, gpuPreference}))}
+        />
       </section>
 
       {/* Right: Split-Screen WebGL2 Viewport & Export */}
@@ -323,7 +392,7 @@ export function VideoUpscalerTab() {
             <FileDropzone
               accept="video/*,.mp4,.mkv,.webm,.mov,.avi"
               title="Video für Anime4K Upscaling hier ablegen"
-              subtitle="Live Vorher/Nachher WebGL2-Vergleich im Split-Screen + MP4 Render-Export"
+              subtitle="Live WebGL2-Vergleich + GPU-beschleunigter MP4-Export (Chunked-Upload bis 16 GB)"
               onFiles={handleLoadFile}
             />
             <div className="flex justify-center">
@@ -347,12 +416,19 @@ export function VideoUpscalerTab() {
                   rec.onstop = () => {
                     const blob = new Blob(chunks, {type: 'video/webm'});
                     const sampleFile = new File([blob], 'anime4k_test_360p.webm', {type: 'video/webm'});
+                    setDemoProgress(null);
                     handleLoadFile([sampleFile]);
                   };
+                  setDemoProgress({phase: 'processing', pct: 2, label: 'Erzeuge 270p Demo-Clip…'});
                   rec.start();
                   let frame = 0;
                   const timer = setInterval(() => {
                     frame++;
+                    setDemoProgress({
+                      phase: 'processing',
+                      pct: Math.round((frame / 48) * 100),
+                      label: `Erzeuge 270p Demo-Clip (${frame}/48 Frames)…`,
+                    });
                     ctx.fillStyle = '#18181b';
                     ctx.fillRect(0, 0, c.width, c.height);
                     // Cel-shaded style outlines & geometric shapes for Anime4K edge testing
@@ -381,11 +457,13 @@ export function VideoUpscalerTab() {
                     }
                   }, 1000 / 24);
                 }}
-                className="rounded-md border border-zinc-300 px-3.5 py-1.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                disabled={Boolean(demoProgress)}
+                className="rounded-md border border-zinc-300 px-3.5 py-1.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
               >
                 Demo-Clip (270p Testmuster) erzeugen
               </button>
             </div>
+            {demoProgress && <TaskProgressBar progress={demoProgress} />}
           </div>
         ) : (
           <div className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-950/70 space-y-4">
@@ -433,10 +511,35 @@ export function VideoUpscalerTab() {
                   ) : (
                     <Download className="h-3.5 w-3.5" />
                   )}
-                  {exporting ? 'Rendere Upscale…' : 'Video hochskalieren'}
+                  {exporting
+                    ? exportProgress
+                      ? `${exportProgress.phase === 'uploading' ? 'Upload' : 'Rendere'} ${exportProgress.pct}%…`
+                      : 'Rendere Upscale…'
+                    : 'Video hochskalieren'}
                 </button>
               </div>
             </div>
+
+            {exporting && exportProgress && (
+              <TaskProgressBar progress={exportProgress} onCancel={handleCancelUpscale} />
+            )}
+
+            {exportStatus && (
+              <div
+                className={`flex items-center gap-2 rounded-lg border px-4 py-3 text-xs ${
+                  exportStatus.ok
+                    ? 'border-zinc-300 bg-zinc-50 text-zinc-900 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100'
+                    : 'border-red-300 bg-red-50/50 text-red-700 dark:border-red-900 dark:bg-red-950/30 dark:text-red-300'
+                }`}
+              >
+                {exportStatus.ok ? (
+                  <Check className="h-4 w-4 shrink-0" />
+                ) : (
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                )}
+                <span>{exportStatus.msg}</span>
+              </div>
+            )}
 
             {/* Hidden video source feeding WebGL2 */}
             <video
@@ -500,23 +603,6 @@ export function VideoUpscalerTab() {
                 {Math.round(splitPos * 100)}%
               </span>
             </div>
-
-            {exportStatus && (
-              <div
-                className={`flex items-center gap-2 rounded-lg border px-4 py-3 text-xs ${
-                  exportStatus.ok
-                    ? 'border-zinc-300 bg-zinc-50 text-zinc-900 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100'
-                    : 'border-red-300 bg-red-50/50 text-red-700 dark:border-red-900 dark:bg-red-950/30 dark:text-red-300'
-                }`}
-              >
-                {exportStatus.ok ? (
-                  <Check className="h-4 w-4 shrink-0" />
-                ) : (
-                  <AlertCircle className="h-4 w-4 shrink-0" />
-                )}
-                <span>{exportStatus.msg}</span>
-              </div>
-            )}
           </div>
         )}
       </section>
