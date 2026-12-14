@@ -128,14 +128,22 @@ export async function probeGpuAcceleration(ffmpegBin: string): Promise<GpuAccele
   const apple = {available: vtH264 || vtH265, h264: vtH264, h265: vtH265};
   const vaapi = {available: vaapiH264 || vaapiH265, h264: vaapiH264, h265: vaapiH265};
 
-  // Probe GPU filter capabilities in parallel where relevant encoders exist
-  const [cudaScale, openclUnsharp, qsvVpp] = await Promise.all([
+  // Probe GPU & slice-threaded filter capabilities in parallel
+  const [cudaScale, openclScale, openclUnsharp, qsvVpp, zscale] = await Promise.all([
     nvidia.available
       ? testFilterPipeline(
           ffmpegBin,
           [],
-          'format=nv12,hwupload_cuda,scale_cuda=256:256:interp_algo=lanczos',
+          'format=nv12,hwupload_cuda,scale_cuda=w=256:h=256:interp_algo=lanczos',
           nvH264 ? 'h264_nvenc' : 'hevc_nvenc',
+        )
+      : Promise.resolve(false),
+    nvidia.available || amd.available || intel.available
+      ? testFilterPipeline(
+          ffmpegBin,
+          ['-init_hw_device', 'opencl=ocl', '-filter_hw_device', 'ocl'],
+          'format=nv12,hwupload,scale_opencl=w=256:h=256,hwdownload,format=nv12',
+          'libx264',
         )
       : Promise.resolve(false),
     nvidia.available || amd.available || intel.available
@@ -154,6 +162,12 @@ export async function probeGpuAcceleration(ffmpegBin: string): Promise<GpuAccele
           qsvH264 ? 'h264_qsv' : 'hevc_qsv',
         )
       : Promise.resolve(false),
+    testFilterPipeline(
+      ffmpegBin,
+      [],
+      'zscale=w=256:h=256:filter=bicubic',
+      'libx264',
+    ),
   ]);
 
   let recommended: GpuPreference = 'cpu';
@@ -161,10 +175,14 @@ export async function probeGpuAcceleration(ffmpegBin: string): Promise<GpuAccele
 
   if (nvidia.available) {
     recommended = 'nvenc';
-    activeLabel = cudaScale ? 'NVIDIA NVENC + CUDA' : 'NVIDIA NVENC';
+    activeLabel = cudaScale
+      ? 'NVIDIA NVENC + CUDA'
+      : openclScale
+        ? 'NVIDIA NVENC + OpenCL'
+        : 'NVIDIA NVENC';
   } else if (amd.available) {
     recommended = 'amf';
-    activeLabel = openclUnsharp ? 'AMD AMF + OpenCL' : 'AMD AMF';
+    activeLabel = openclScale || openclUnsharp ? 'AMD AMF + OpenCL' : 'AMD AMF';
   } else if (intel.available) {
     recommended = 'qsv';
     activeLabel = qsvVpp ? 'Intel QuickSync + VPP' : 'Intel QuickSync';
@@ -185,8 +203,10 @@ export async function probeGpuAcceleration(ffmpegBin: string): Promise<GpuAccele
     vaapi,
     gpuFilters: {
       cudaScale,
+      openclScale,
       openclUnsharp,
       qsvVpp,
+      zscale,
     },
   };
 }
@@ -212,6 +232,7 @@ export function buildVideoEncoderPlan(
   preference: GpuPreference | undefined,
   gpu: GpuAccelerationInfo,
   cpuPreset: 'fast' | 'veryfast' = 'fast',
+  hwPreset: 'fast' | 'balanced' = 'balanced',
 ): VideoEncoderPlan {
   const clampedCrf = Math.max(14, Math.min(36, Math.round(crf)));
   const cpuFallbackArgs = buildCpuArgs(codec, clampedCrf, cpuPreset);
@@ -261,7 +282,10 @@ export function buildVideoEncoderPlan(
 
   if (chosen === 'nvenc') {
     const enc = codec === 'h265' ? 'hevc_nvenc' : 'h264_nvenc';
-    const args = ['-c:v', enc, '-preset', 'p4', '-tune', 'hq', '-rc', 'vbr', '-cq', String(clampedCrf), '-b:v', '0', '-pix_fmt', 'yuv420p'];
+    const args =
+      hwPreset === 'fast'
+        ? ['-c:v', enc, '-preset', 'p1', '-tune', 'll', '-rc', 'vbr', '-cq', String(clampedCrf), '-b:v', '0', '-pix_fmt', 'yuv420p']
+        : ['-c:v', enc, '-preset', 'p4', '-tune', 'hq', '-rc', 'vbr', '-cq', String(clampedCrf), '-b:v', '0', '-pix_fmt', 'yuv420p'];
     if (codec === 'h265') args.push('-tag:v', 'hvc1');
     return {
       primaryArgs: args,
@@ -276,7 +300,7 @@ export function buildVideoEncoderPlan(
     const enc = codec === 'h265' ? 'hevc_amf' : 'h264_amf';
     const args = [
       '-c:v', enc,
-      '-quality', 'balanced',
+      '-quality', hwPreset === 'fast' ? 'speed' : 'balanced',
       '-rc', 'cqp',
       '-qp_i', String(clampedCrf),
       '-qp_p', String(clampedCrf),
@@ -294,7 +318,12 @@ export function buildVideoEncoderPlan(
 
   if (chosen === 'qsv') {
     const enc = codec === 'h265' ? 'hevc_qsv' : 'h264_qsv';
-    const args = ['-c:v', enc, '-preset', 'medium', '-global_quality', String(clampedCrf), '-pix_fmt', 'nv12'];
+    const args = [
+      '-c:v', enc,
+      '-preset', hwPreset === 'fast' ? 'veryfast' : 'medium',
+      '-global_quality', String(clampedCrf),
+      '-pix_fmt', 'nv12',
+    ];
     if (codec === 'h265') args.push('-tag:v', 'hvc1');
     return {
       primaryArgs: args,
@@ -487,43 +516,82 @@ export async function runFfmpegWithGpuFallback(options: {
   }
 }
 
-export async function probeDurationQuick(ffprobeBin: string, filePath: string): Promise<number> {
+export interface QuickMediaMetadata {
+  durationSec: number;
+  width: number;
+  height: number;
+  videoCodec: string;
+  audioCodec: string;
+}
+
+export async function probeMediaMetadataQuick(ffprobeBin: string, filePath: string): Promise<QuickMediaMetadata> {
+  const result: QuickMediaMetadata = {
+    durationSec: 0,
+    width: 0,
+    height: 0,
+    videoCodec: '',
+    audioCodec: '',
+  };
   try {
     const {stdout} = await execFileAsync(
       ffprobeBin,
-      ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', filePath],
-      {timeout: 10_000},
-    );
-    const d = Number(stdout.trim());
-    if (Number.isFinite(d) && d > 0.05) return d;
-
-    // Fallback for WebM/MKV containers lacking container-level duration
-    const {stdout: streamOut} = await execFileAsync(
-      ffprobeBin,
       [
         '-v', 'error',
-        '-select_streams', 'v:0',
-        '-show_entries', 'stream=duration,nb_frames,r_frame_rate',
-        '-of', 'default=noprint_wrappers=1',
+        '-show_entries', 'format=duration:stream=codec_type,codec_name,width,height,duration,nb_frames,r_frame_rate',
+        '-of', 'json',
         filePath,
       ],
-      {timeout: 8_000},
+      {timeout: 10_000, maxBuffer: 2 * 1024 * 1024},
     );
-    const durM = streamOut.match(/duration=([\d.]+)/);
-    if (durM && Number(durM[1]) > 0.05) return Number(durM[1]);
-    const framesM = streamOut.match(/nb_frames=(\d+)/);
-    const rateM = streamOut.match(/r_frame_rate=(\d+)\/(\d+)/);
-    if (framesM && rateM && Number(rateM[2]) > 0) {
-      const fps = Number(rateM[1]) / Number(rateM[2]);
-      if (fps > 0) {
-        const est = Number(framesM[1]) / fps;
-        if (Number.isFinite(est) && est > 0.05) return est;
+    const parsed = JSON.parse(stdout) as {
+      format?: {duration?: string | number};
+      streams?: Array<{
+        codec_type?: string;
+        codec_name?: string;
+        width?: number;
+        height?: number;
+        duration?: string | number;
+        nb_frames?: string | number;
+        r_frame_rate?: string;
+      }>;
+    };
+
+    const fmtDur = Number(parsed.format?.duration);
+    if (Number.isFinite(fmtDur) && fmtDur > 0.05) {
+      result.durationSec = fmtDur;
+    }
+
+    for (const st of parsed.streams || []) {
+      if (st.codec_type === 'video' && !result.videoCodec) {
+        result.videoCodec = String(st.codec_name || '').toLowerCase();
+        result.width = Number(st.width) || 0;
+        result.height = Number(st.height) || 0;
+        if (result.durationSec <= 0) {
+          const sd = Number(st.duration);
+          if (Number.isFinite(sd) && sd > 0.05) {
+            result.durationSec = sd;
+          } else if (st.nb_frames && st.r_frame_rate) {
+            const m = String(st.r_frame_rate).match(/(\d+)\/(\d+)/);
+            if (m && Number(m[2]) > 0) {
+              const fps = Number(m[1]) / Number(m[2]);
+              const est = Number(st.nb_frames) / fps;
+              if (Number.isFinite(est) && est > 0.05) result.durationSec = est;
+            }
+          }
+        }
+      } else if (st.codec_type === 'audio' && !result.audioCodec) {
+        result.audioCodec = String(st.codec_name || '').toLowerCase();
       }
     }
-    return 0;
   } catch {
-    return 0;
+    // ignore
   }
+  return result;
+}
+
+export async function probeDurationQuick(ffprobeBin: string, filePath: string): Promise<number> {
+  const meta = await probeMediaMetadataQuick(ffprobeBin, filePath);
+  return meta.durationSec;
 }
 
 // --- Chunked Upload Staging Manager (Supports up to 16 GiB per file in 8 MiB chunks) ---

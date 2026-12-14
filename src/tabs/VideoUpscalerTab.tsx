@@ -375,7 +375,7 @@ export function VideoUpscalerTab() {
             ))}
           </div>
           <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
-            Schnell nutzt Pre-Scale-Filter & GPU-Scaling für maximale FPS; Ultra Detail nutzt zeitlichen CPU-Denoiser.
+            Schnell nutzt GPU-Scaling (CUDA/OpenCL) bzw. Multi-Thread-zscale &amp; NVENC p1 für maximale FPS.
           </p>
         </div>
 

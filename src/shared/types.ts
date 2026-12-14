@@ -30,8 +30,10 @@ export interface GpuAccelerationInfo {
   vaapi: GpuVendorSupport;
   gpuFilters?: {
     cudaScale: boolean;
+    openclScale?: boolean;
     openclUnsharp: boolean;
     qsvVpp: boolean;
+    zscale?: boolean;
   };
 }
 
@@ -594,27 +596,121 @@ export type TexturePattern =
   | 'stone_brick'
   | 'wood_planks'
   | 'metal_scifi'
+  | 'cyber_circuit'
+  | 'hex_honeycomb'
   | 'fabric_weave'
   | 'organic_scales'
   | 'terrain_rock'
   | 'energy_marble'
+  | 'stained_glass'
+  | 'asphalt_road'
+  | 'ice_crystal'
+  | 'ceramic_tile'
   | 'abstract_noise';
 
+export type TextureOverlayLayer =
+  | 'moss'
+  | 'rust'
+  | 'cracks'
+  | 'gold_kintsugi'
+  | 'wet'
+  | 'snow'
+  | 'scratches'
+  | 'dirt'
+  | 'rivets'
+  | 'glow_veins'
+  | 'runes'
+  | 'petals'
+  | 'stripes'
+  | 'stars';
+
+export type TextureNormalFormat = 'opengl' | 'directx';
+
+export type UnityPbrPreset = 'urp_standard' | 'hdrp' | 'all_maps';
+
 export type TextureExportFormat = 'png' | 'webp';
+
+export type TextureGeneratorKernel =
+  | 'soil_organic'
+  | 'voronoi_cells'
+  | 'blocks_grid'
+  | 'fibers_grain'
+  | 'geometric_pattern'
+  | 'grass_tufts'
+  | 'pebbles_scatter'
+  | 'veins_cracks'
+  | 'puddles_wet'
+  | 'vector_stamps';
+
+export type TextureLayerMaskMode =
+  | 'full'
+  | 'patches'
+  | 'crevices'
+  | 'peaks'
+  | 'veins'
+  | 'stripes';
+
+export interface TextureLayerSpec {
+  id: string;
+  name: string;
+  enabled: boolean;
+  kernel: TextureGeneratorKernel;
+  variant?: string;
+  maskMode: TextureLayerMaskMode;
+  coverage: number; // 0..1
+  maskSoftness: number; // 0.02..0.9
+  heightBlend: number; // 0..1
+  scale: number; // 0.4..10
+  warp: number; // 0..1
+  anisotropy: number; // -1..1
+  heightStrength: number; // -0.6..1.2
+  colors: string[]; // 3..6 hex colors for this layer
+  roughness: number; // 0.04..0.98
+  metallic: number; // 0..1
+  emissive: number; // 0..2
+  seedOffset: number;
+}
+
+export interface TexturePromptAnalysis {
+  baseMaterial: string;
+  baseMaterialLabel: string;
+  clauses: string[];
+  detectedColors: {name: string; hex: string; role: string}[];
+  activeLayers: TextureOverlayLayer[];
+  layerSummaries: {name: string; kernel: TextureGeneratorKernel; maskMode: TextureLayerMaskMode; colors: string[]}[];
+  traits: string[];
+  hasEmissive: boolean;
+  metallicHint: number;
+  roughnessHint: number;
+  summary: string;
+}
 
 export interface TextureGenerateOptions {
   prompt: string;
   style: TextureStyle;
   styleBlend: number; // 0..100
-  pattern: TexturePattern;
+  /** Kept optional for backwards compatibility; 'auto' compiles fresh from prompt */
+  pattern?: TexturePattern;
+  /** Optional explicit composable layer graph. If provided, renders these exact layers instead of compiling from prompt. */
+  layers?: TextureLayerSpec[];
   resolution: 512 | 1024 | 2048;
   seamless: boolean;
   seed: number;
   scale: number;
   detail: number;
+  /** Optional global palette override (up to 8 hex colors) */
+  palette?: string[];
   primaryColor?: string;
   secondaryColor?: string;
   accentColor?: string;
+  overlays?: TextureOverlayLayer[];
+  manualOverlaysOnly?: boolean;
+  normalFormat?: TextureNormalFormat;
+  normalStrength?: number; // 0.3..3.0
+  metallicBoost?: number; // -1..1 offset
+  roughnessOffset?: number; // -0.5..0.5 offset
+  weathering?: number; // 0..1
+  emissiveIntensity?: number; // 0..2
   exportFormat: TextureExportFormat;
   webpQuality: number;
 }
@@ -625,25 +721,61 @@ export interface TextureFromImageOptions {
   resolution: 512 | 1024 | 2048;
   seamless: boolean;
   blendWidthPct: number;
+  normalFormat?: TextureNormalFormat;
+  normalStrength?: number;
   exportFormat: TextureExportFormat;
   webpQuality: number;
 }
 
 export interface TextureGenerateResponse {
   albedoDataUrl: string;
+  /** Backwards-compatible alias for normalDataUrl */
   bumpDataUrl: string;
+  normalDataUrl: string;
   roughnessDataUrl: string;
+  metallicDataUrl: string;
+  aoDataUrl: string;
+  heightDataUrl: string;
+  emissiveDataUrl: string;
+  hasEmissive: boolean;
+  /** Unity Standard / URP packed RGBA (R=Metallic, A=Smoothness) */
+  unityMetallicSmoothnessDataUrl: string;
+  /** Unity HDRP packed RGBA (R=Metallic, G=AO, B=Detail/Height, A=Smoothness) */
+  unityMaskMapDataUrl: string;
   width: number;
   height: number;
   format: TextureExportFormat;
   seamless: boolean;
   style: TextureStyle;
+  normalFormat: TextureNormalFormat;
   promptNotes?: string;
+  promptAnalysis: TexturePromptAnalysis;
+  /** Compiled or rendered layer graph so the UI can inspect & tweak every layer live */
+  layers: TextureLayerSpec[];
+  palette: string[];
   resolvedColors: {
     primary: string;
     secondary: string;
     accent: string;
   };
+}
+
+export interface TexturePackExportRequest {
+  name: string;
+  preset: UnityPbrPreset;
+  format: TextureExportFormat;
+  webpQuality: number;
+  normalFormat: TextureNormalFormat;
+  albedoDataUrl: string;
+  normalDataUrl: string;
+  roughnessDataUrl: string;
+  metallicDataUrl: string;
+  aoDataUrl: string;
+  heightDataUrl: string;
+  emissiveDataUrl?: string;
+  hasEmissive?: boolean;
+  unityMetallicSmoothnessDataUrl: string;
+  unityMaskMapDataUrl: string;
 }
 
 export interface TextureLagerEntry {
@@ -657,7 +789,16 @@ export interface TextureLagerEntry {
   format: TextureExportFormat;
   albedoDataUrl: string;
   bumpDataUrl?: string;
+  normalDataUrl?: string;
   roughnessDataUrl?: string;
+  metallicDataUrl?: string;
+  aoDataUrl?: string;
+  heightDataUrl?: string;
+  emissiveDataUrl?: string;
+  hasEmissive?: boolean;
+  unityMetallicSmoothnessDataUrl?: string;
+  unityMaskMapDataUrl?: string;
+  palette?: string[];
   createdAt: number;
 }
 

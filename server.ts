@@ -15,17 +15,21 @@ import path from 'node:path';
 import {pipeline as streamPipeline} from 'node:stream/promises';
 import {createRequire} from 'node:module';
 import 'dotenv/config';
-import {generateProceduralTexture, processUploadedImageToTexture} from './server/textureEngine';
+import {
+  buildUnityPbrPackZip,
+  generateProceduralTexture,
+  processUploadedImageToTexture,
+} from './server/textureEngine';
 import {
   MAX_UPLOAD_FILE_BYTES,
   MAX_SINGLE_CHUNK_BYTES,
   RECOMMENDED_CHUNK_BYTES,
   RenderJobManager,
   StagedUploadManager,
-  binaryHasHardwareEncoders,
   buildVideoEncoderPlan,
   probeDurationQuick,
   probeGpuAcceleration,
+  probeMediaMetadataQuick,
   runFfmpegTracked,
   runFfmpegWithGpuFallback,
   type FfmpegRunProgress,
@@ -379,8 +383,57 @@ const videoEditSchema = z.object({
   })).max(100).default([]),
 });
 
+const textureOverlayLayerEnum = z.enum([
+  'moss',
+  'rust',
+  'cracks',
+  'gold_kintsugi',
+  'wet',
+  'snow',
+  'scratches',
+  'dirt',
+  'rivets',
+  'glow_veins',
+  'runes',
+  'petals',
+  'stripes',
+  'stars',
+]);
+
+const textureLayerSpecSchema = z.object({
+  id: z.string().max(64),
+  name: z.string().max(80),
+  enabled: z.boolean().default(true),
+  kernel: z.enum([
+    'soil_organic',
+    'voronoi_cells',
+    'blocks_grid',
+    'fibers_grain',
+    'geometric_pattern',
+    'grass_tufts',
+    'pebbles_scatter',
+    'veins_cracks',
+    'puddles_wet',
+    'vector_stamps',
+  ]),
+  variant: z.string().max(40).optional(),
+  maskMode: z.enum(['full', 'patches', 'crevices', 'peaks', 'veins', 'stripes']).default('patches'),
+  coverage: z.coerce.number().min(0.05).max(1).default(0.5),
+  maskSoftness: z.coerce.number().min(0.02).max(0.95).default(0.2),
+  heightBlend: z.coerce.number().min(0).max(1).default(0.65),
+  scale: z.coerce.number().min(0.3).max(10).default(1),
+  warp: z.coerce.number().min(0).max(1).default(0.3),
+  anisotropy: z.coerce.number().min(-1).max(1).default(0),
+  heightStrength: z.coerce.number().min(-0.8).max(1.4).default(0.55),
+  colors: z.array(z.string().regex(/^#[0-9a-fA-F]{6}$/)).min(2).max(6),
+  roughness: z.coerce.number().min(0.04).max(0.98).default(0.65),
+  metallic: z.coerce.number().min(0).max(1).default(0),
+  emissive: z.coerce.number().min(0).max(2).default(0),
+  seedOffset: z.coerce.number().int().min(0).max(99999).default(11),
+});
+
 const textureGenerateSchema = z.object({
-  prompt: z.string().trim().max(400).default(''),
+  prompt: z.string().trim().max(600).default(''),
   style: z.enum(['realistic', 'stylized', 'cartoon', 'anime']).default('realistic'),
   styleBlend: z.coerce.number().min(0).max(100).default(0),
   pattern: z.enum([
@@ -388,20 +441,36 @@ const textureGenerateSchema = z.object({
     'stone_brick',
     'wood_planks',
     'metal_scifi',
+    'cyber_circuit',
+    'hex_honeycomb',
     'fabric_weave',
     'organic_scales',
     'terrain_rock',
     'energy_marble',
+    'stained_glass',
+    'asphalt_road',
+    'ice_crystal',
+    'ceramic_tile',
     'abstract_noise',
-  ]).default('auto'),
+  ]).optional().default('auto'),
+  layers: z.array(textureLayerSpecSchema).max(10).optional(),
   resolution: z.coerce.number().refine((v) => v === 512 || v === 1024 || v === 2048).default(1024),
   seamless: z.boolean().default(true),
   seed: z.coerce.number().int().min(1).max(999999).default(42),
   scale: z.coerce.number().min(1).max(12).default(3),
   detail: z.coerce.number().min(0).max(1).default(0.7),
+  palette: z.array(z.string().regex(/^#[0-9a-fA-F]{6}$/)).max(8).optional(),
   primaryColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
   secondaryColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
   accentColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+  overlays: z.array(textureOverlayLayerEnum).max(14).optional(),
+  manualOverlaysOnly: z.boolean().optional(),
+  normalFormat: z.enum(['opengl', 'directx']).default('opengl'),
+  normalStrength: z.coerce.number().min(0.3).max(3.0).optional(),
+  metallicBoost: z.coerce.number().min(-1).max(1).optional(),
+  roughnessOffset: z.coerce.number().min(-0.5).max(0.5).optional(),
+  weathering: z.coerce.number().min(0).max(1).optional(),
+  emissiveIntensity: z.coerce.number().min(0).max(2).optional(),
   exportFormat: z.enum(['png', 'webp']).default('png'),
   webpQuality: z.coerce.number().int().min(40).max(100).default(90),
 });
@@ -412,15 +481,35 @@ const textureFromImageSchema = z.object({
   resolution: z.coerce.number().refine((v) => v === 512 || v === 1024 || v === 2048).default(1024),
   seamless: z.union([z.boolean(), z.string()]).transform((v) => v === true || v === 'true').default(true),
   blendWidthPct: z.coerce.number().min(10).max(45).default(24),
+  normalFormat: z.enum(['opengl', 'directx']).default('opengl'),
+  normalStrength: z.coerce.number().min(0.3).max(3.0).default(1.2),
   exportFormat: z.enum(['png', 'webp']).default('png'),
   webpQuality: z.coerce.number().int().min(40).max(100).default(90),
 });
 
 const textureExportSchema = z.object({
-  dataUrl: z.string().min(20).max(20_000_000),
+  dataUrl: z.string().min(20).max(25_000_000),
   format: z.enum(['png', 'webp']).default('png'),
   webpQuality: z.coerce.number().int().min(40).max(100).default(90),
   filename: z.string().trim().max(100).default('texture'),
+});
+
+const texturePackExportSchema = z.object({
+  name: z.string().trim().max(80).default('Material'),
+  preset: z.enum(['urp_standard', 'hdrp', 'all_maps']).default('urp_standard'),
+  format: z.enum(['png', 'webp']).default('png'),
+  webpQuality: z.coerce.number().int().min(40).max(100).default(92),
+  normalFormat: z.enum(['opengl', 'directx']).default('opengl'),
+  albedoDataUrl: z.string().min(20).max(25_000_000),
+  normalDataUrl: z.string().min(20).max(25_000_000),
+  roughnessDataUrl: z.string().min(20).max(25_000_000),
+  metallicDataUrl: z.string().min(20).max(25_000_000),
+  aoDataUrl: z.string().min(20).max(25_000_000),
+  heightDataUrl: z.string().min(20).max(25_000_000),
+  emissiveDataUrl: z.string().max(25_000_000).optional(),
+  hasEmissive: z.boolean().optional(),
+  unityMetallicSmoothnessDataUrl: z.string().min(20).max(25_000_000),
+  unityMaskMapDataUrl: z.string().min(20).max(25_000_000),
 });
 
 function formatAssTimestamp(sec: number): string {
@@ -569,7 +658,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
   close: () => Promise<void>;
 }> {
   const app = express();
-  app.use(express.json({limit: '18mb'}));
+  app.use(express.json({limit: '85mb'}));
 
   const runtimeTarget = options.runtimeTarget || 'web-express';
 
@@ -596,22 +685,24 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
   resolvedFfprobeBin = ffprobeInfo.bin;
   resolvedYtDlpBin = ytDlpPath;
 
-  // Prefer hardware-encoder-capable system FFmpeg when bundled static FFmpeg lacks NVENC/AMF/QSV
-  if (!process.env.FFMPEG_PATH?.trim() && ffmpegInfo.available && resolvedFfmpegBin !== 'ffmpeg') {
-    const bundledHasHw = await binaryHasHardwareEncoders(resolvedFfmpegBin);
-    if (!bundledHasHw && (await checkBinary('ffmpeg', ['-version']))) {
-      const sysHasHw = await binaryHasHardwareEncoders('ffmpeg');
-      if (sysHasHw) {
-        resolvedFfmpegBin = 'ffmpeg';
-      }
-    }
-  }
-
   const hasFfmpeg = ffmpegInfo.available;
   const hasFfprobe = ffprobeInfo.available;
   const hasYtDlp = Boolean(resolvedYtDlpBin);
 
-  if (hasFfmpeg) {
+  // Prefer hardware-encoder + GPU-filter capable system FFmpeg over bundled static FFmpeg
+  if (!process.env.FFMPEG_PATH?.trim() && hasFfmpeg && resolvedFfmpegBin !== 'ffmpeg') {
+    const bundledGpu = await probeGpuAcceleration(resolvedFfmpegBin);
+    cachedGpuInfo = bundledGpu;
+    const bundledHasScaleFilter = Boolean(bundledGpu.gpuFilters?.cudaScale || bundledGpu.gpuFilters?.openclScale);
+    if ((!bundledGpu.available || !bundledHasScaleFilter) && (await checkBinary('ffmpeg', ['-version']))) {
+      const sysGpu = await probeGpuAcceleration('ffmpeg');
+      const sysHasScaleFilter = Boolean(sysGpu.gpuFilters?.cudaScale || sysGpu.gpuFilters?.openclScale);
+      if ((sysGpu.available && !bundledGpu.available) || (sysGpu.available && sysHasScaleFilter && !bundledHasScaleFilter)) {
+        resolvedFfmpegBin = 'ffmpeg';
+        cachedGpuInfo = sysGpu;
+      }
+    }
+  } else if (hasFfmpeg) {
     cachedGpuInfo = await probeGpuAcceleration(resolvedFfmpegBin);
   }
 
@@ -2642,21 +2733,58 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       'mp4',
     );
 
+    const meta = await probeMediaMetadataQuick(resolvedFfprobeBin, file.path);
+    const inW = meta.width;
+    const inH = meta.height;
+    const inPixels = inW > 0 && inH > 0 ? inW * inH : 1_000_000;
+
+    let targetW = 0;
+    let targetH = 0;
+    if (inW > 0 && inH > 0) {
+      if (opts.scale === '2x') {
+        targetW = Math.max(2, Math.round((inW * 2) / 2) * 2);
+        targetH = Math.max(2, Math.round((inH * 2) / 2) * 2);
+      } else if (opts.scale === '1080p') {
+        targetH = 1080;
+        targetW = Math.max(2, Math.round(((inW * 1080) / inH) / 2) * 2);
+      } else {
+        targetH = 2160;
+        targetW = Math.max(2, Math.round(((inW * 2160) / inH) / 2) * 2);
+      }
+    }
+
     const scaleExpr =
-      opts.scale === '2x'
-        ? 'trunc(iw*2/2)*2:trunc(ih*2/2)*2'
-        : opts.scale === '1080p'
-          ? '-2:1080'
-          : '-2:2160';
+      targetW > 0 && targetH > 0
+        ? `${targetW}:${targetH}`
+        : opts.scale === '2x'
+          ? 'trunc(iw*2/2)*2:trunc(ih*2/2)*2'
+          : opts.scale === '1080p'
+            ? '-2:1080'
+            : '-2:2160';
+
+    const exactGpuDims =
+      targetW > 0 && targetH > 0
+        ? `w=${targetW}:h=${targetH}`
+        : opts.scale === '2x'
+          ? "w='trunc(iw*2/2)*2':h='trunc(ih*2/2)*2'"
+          : opts.scale === '1080p'
+            ? 'w=-2:h=1080'
+            : 'w=-2:h=2160';
 
     const casStrength = Math.min(1, Math.max(0.05, opts.sharpness * 0.68)).toFixed(2);
     const filterThreads = String(Math.max(2, Math.min(8, os.cpus().length || 4)));
+    const hasZscale = Boolean(cachedGpuInfo.gpuFilters?.zscale);
+    const audioArgs =
+      meta.audioCodec === 'aac' || meta.audioCodec === 'mp3'
+        ? ['-c:a', 'copy']
+        : ['-c:a', 'aac', '-b:a', '192k'];
 
-    const buildUpscaleFilterChain = (allowCudaScale: boolean): string[] => {
+    const buildUpscaleFilterChain = (
+      gpuScaleMode: 'cuda' | 'opencl' | 'cpu',
+    ): {preInputArgs: string[]; filters: string[]; usesHwFrames: boolean} => {
       const filters: string[] = [];
 
       if (speedProfile === 'quality') {
-        // High-precision multi-stage reference pipeline (slower CPU stages)
         if (opts.denoise > 0.05) {
           const thresh = (
             opts.mode === 'anime4k_b' ? 0.02 + opts.denoise * 0.06 : 0.015 + opts.denoise * 0.04
@@ -2688,96 +2816,149 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
           filters.push(`cas=strength=${casStrength}`);
           filters.push(`unsharp=5:5:${(0.35 + opts.sharpness * 0.6).toFixed(2)}:5:5:0.1`);
         }
-        return filters;
+        return {preInputArgs: [], filters, usesHwFrames: false};
       }
 
-      // Fast / Balanced Pipeline: run denoise, color EQ & line-prep BEFORE scaling (6.6x–26x fewer pixels!)
-      if (opts.denoise > (speedProfile === 'fast' ? 0.15 : 0.06)) {
+      if (speedProfile === 'fast') {
+        if (opts.mode === 'pixel_hqx') {
+          filters.push('hqx=2');
+          if (opts.scale !== '2x') filters.push(`scale=${scaleExpr}:flags=neighbor`);
+          return {preInputArgs: [], filters, usesHwFrames: false};
+        }
+
+        // Spatial-only light denoise ONLY when explicitly dialed high (>= 0.55)
+        if (opts.denoise >= 0.55) {
+          const lumaS = (opts.denoise * 1.8).toFixed(2);
+          const chromaS = (opts.denoise * 1.2).toFixed(2);
+          filters.push(`hqdn3d=${lumaS}:${chromaS}:0:0`);
+        }
+
+        // GPU CUDA VRAM path: zero CPU scaling or post-scale CPU filters
+        if (gpuScaleMode === 'cuda') {
+          filters.push(`format=nv12,hwupload_cuda,scale_cuda=${exactGpuDims}:interp_algo=lanczos`);
+          return {preInputArgs: [], filters, usesHwFrames: true};
+        }
+
+        // GPU OpenCL path (AMD / Intel / non-CUDA NVENC builds)
+        if (gpuScaleMode === 'opencl' && targetW > 0 && targetH > 0) {
+          const openclParts = [`format=nv12,hwupload,scale_opencl=${exactGpuDims}`];
+          if (opts.sharpness >= 0.35 && cachedGpuInfo.gpuFilters?.openclUnsharp) {
+            const amt = Math.min(1.2, 0.25 + opts.sharpness * 0.55).toFixed(2);
+            openclParts.push(`unsharp_opencl=lx=3:ly=3:la=${amt}`);
+          }
+          openclParts.push('hwdownload,format=nv12');
+          return {
+            preInputArgs: ['-init_hw_device', 'opencl=ocl', '-filter_hw_device', 'ocl'],
+            filters: openclParts,
+            usesHwFrames: false,
+          };
+        }
+
+        // Fast multi-threaded CPU scaling feeding GPU NVENC/AMF/QSV
+        if (inPixels <= 1_000_000 && opts.sharpness >= 0.25) {
+          filters.push(`cas=strength=${casStrength}`);
+        }
+        if (hasZscale) {
+          filters.push(`zscale=${scaleExpr}:filter=${inPixels <= 1_000_000 ? 'bicubic' : 'lanczos'}`);
+        } else {
+          filters.push(`scale=${scaleExpr}:flags=fast_bilinear`);
+        }
+        return {preInputArgs: [], filters, usesHwFrames: false};
+      }
+
+      // Balanced profile: pre-scale denoise + crispness + Lanczos / CUDA
+      if (opts.denoise > 0.1) {
         const lumaS = (opts.denoise * (opts.mode === 'anime4k_b' ? 3.2 : 2.1)).toFixed(2);
         const chromaS = (opts.denoise * (opts.mode === 'anime4k_b' ? 2.4 : 1.5)).toFixed(2);
         const tempS = (opts.denoise * (opts.mode === 'anime4k_b' ? 4.0 : 2.6)).toFixed(2);
         filters.push(`hqdn3d=${lumaS}:${chromaS}:${tempS}:${chromaS}`);
       }
-
       if (opts.mode === 'anime4k_a') {
         filters.push('eq=contrast=1.03:saturation=1.04');
         if (opts.lineWeight > 0.08) {
-          const amt = (0.25 + opts.lineWeight * 0.85).toFixed(2);
-          filters.push(`unsharp=3:3:${amt}:3:3:0.15`);
+          filters.push(`unsharp=3:3:${(0.25 + opts.lineWeight * 0.85).toFixed(2)}:3:3:0.15`);
         }
       } else if (opts.mode === 'anime4k_c') {
         filters.push('eq=contrast=1.05:saturation=1.06');
-        const amt = (0.45 + opts.lineWeight * 1.05).toFixed(2);
-        filters.push(`unsharp=3:3:${amt}:3:3:0.25`);
+        filters.push(`unsharp=3:3:${(0.45 + opts.lineWeight * 1.05).toFixed(2)}:3:3:0.25`);
       } else if (opts.mode === 'realesrgan_crisp' && opts.sharpness > 0.15) {
         filters.push(`unsharp=3:3:${(0.25 + opts.sharpness * 0.45).toFixed(2)}:3:3:0.1`);
       }
 
-      // Hardware CUDA VRAM Scaling path when NVIDIA NVENC + scale_cuda are verified
-      if (allowCudaScale && opts.mode !== 'pixel_hqx') {
+      if (gpuScaleMode === 'cuda') {
         const cudaCas = Math.min(1, Number(casStrength) + (opts.mode === 'anime4k_c' ? 0.12 : 0)).toFixed(2);
-        if (opts.sharpness > 0.05) {
-          filters.push(`cas=strength=${cudaCas}`);
-        }
-        const cudaScaleExpr =
-          opts.scale === '2x'
-            ? "w='trunc(iw*2/2)*2':h='trunc(ih*2/2)*2'"
-            : opts.scale === '1080p'
-              ? 'w=-2:h=1080'
-              : 'w=-2:h=2160';
-        filters.push(`format=nv12,hwupload_cuda,scale_cuda=${cudaScaleExpr}:interp_algo=lanczos`);
-        return filters;
+        if (opts.sharpness > 0.05) filters.push(`cas=strength=${cudaCas}`);
+        filters.push(`format=nv12,hwupload_cuda,scale_cuda=${exactGpuDims}:interp_algo=lanczos`);
+        return {preInputArgs: [], filters, usesHwFrames: true};
       }
 
-      // Fast SIMD Scaling
       if (opts.mode === 'pixel_hqx') {
         filters.push('hqx=2');
         if (opts.scale !== '2x') filters.push(`scale=${scaleExpr}:flags=neighbor`);
+      } else if (hasZscale) {
+        filters.push(`zscale=${scaleExpr}:filter=${opts.mode === 'anime4k_b' ? 'spline36' : 'lanczos'}`);
       } else if (opts.mode === 'anime4k_b') {
         filters.push(`scale=${scaleExpr}:flags=spline`);
       } else {
-        filters.push(`scale=${scaleExpr}:flags=${speedProfile === 'fast' ? 'bicubic' : 'lanczos'}`);
+        filters.push(`scale=${scaleExpr}:flags=lanczos`);
       }
 
-      // Single-pass post-scale Contrast Adaptive Sharpening
       if (opts.mode !== 'pixel_hqx') {
         const postCas =
           opts.mode === 'anime4k_c'
             ? Math.min(1, Number(casStrength) + 0.15).toFixed(2)
             : casStrength;
         filters.push(`cas=strength=${postCas}`);
-        if (speedProfile === 'balanced' && opts.mode === 'anime4k_b') {
-          filters.push(`unsharp=3:3:${(0.2 + opts.sharpness * 0.35).toFixed(2)}:3:3:0.1`);
-        }
       }
 
-      return filters;
+      return {preInputArgs: [], filters, usesHwFrames: false};
     };
 
-    const encoderPlan = buildVideoEncoderPlan(opts.codec, opts.crf, opts.gpuPreference, cachedGpuInfo, 'fast');
+    const encoderPlan = buildVideoEncoderPlan(
+      opts.codec,
+      opts.crf,
+      opts.gpuPreference,
+      cachedGpuInfo,
+      speedProfile === 'fast' ? 'veryfast' : 'fast',
+      speedProfile === 'fast' ? 'fast' : 'balanced',
+    );
     const canUseCudaScale =
       Boolean(cachedGpuInfo.gpuFilters?.cudaScale) &&
       encoderPlan.isHardware &&
       encoderPlan.primaryLabel.includes('NVENC') &&
       speedProfile !== 'quality' &&
       opts.mode !== 'pixel_hqx';
+    const canUseOpenclScale =
+      !canUseCudaScale &&
+      Boolean(cachedGpuInfo.gpuFilters?.openclScale) &&
+      encoderPlan.isHardware &&
+      speedProfile === 'fast' &&
+      opts.mode !== 'pixel_hqx' &&
+      targetW > 0 &&
+      targetH > 0;
 
     const buildUpscaleArgs = (encArgs: string[], isHardwarePass: boolean): string[] => {
-      const useCudaThisPass = isHardwarePass && canUseCudaScale;
-      const filters = buildUpscaleFilterChain(useCudaThisPass);
-      const effectiveEncArgs = useCudaThisPass
+      const gpuMode: 'cuda' | 'opencl' | 'cpu' =
+        isHardwarePass && canUseCudaScale
+          ? 'cuda'
+          : isHardwarePass && canUseOpenclScale
+            ? 'opencl'
+            : 'cpu';
+
+      const {preInputArgs, filters, usesHwFrames} = buildUpscaleFilterChain(gpuMode);
+      const effectiveEncArgs = usesHwFrames
         ? encArgs.filter((arg, idx, arr) => arg !== '-pix_fmt' && arr[idx - 1] !== '-pix_fmt')
         : encArgs;
 
       return [
         '-y',
+        ...preInputArgs,
         '-threads', '0',
         '-filter_threads', filterThreads,
         '-i', file!.path,
         '-vf', filters.join(','),
         ...effectiveEncArgs,
-        '-c:a', 'aac',
-        '-b:a', '192k',
+        ...audioArgs,
         '-movflags', '+faststart',
         outputPath,
       ];
@@ -2791,13 +2972,12 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
 
       void (async () => {
         try {
-          const durationSec = await probeDurationQuick(resolvedFfprobeBin, file!.path);
           const {encoderUsed} = await runFfmpegWithGpuFallback({
             ffmpegBin: resolvedFfmpegBin,
             buildArgs: buildUpscaleArgs,
             plan: encoderPlan,
             outputPath,
-            durationSec,
+            durationSec: meta.durationSec,
             onProgress: (p) => {
               job.progressPct = p.progressPct;
               job.fps = p.fps;
@@ -2837,13 +3017,12 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     }
 
     try {
-      const durationSec = await probeDurationQuick(resolvedFfprobeBin, file.path);
       const {encoderUsed} = await runFfmpegWithGpuFallback({
         ffmpegBin: resolvedFfmpegBin,
         buildArgs: buildUpscaleArgs,
         plan: encoderPlan,
         outputPath,
-        durationSec,
+        durationSec: meta.durationSec,
       });
       const stat = await fsp.stat(outputPath);
       res.setHeader('X-Output-Size', String(stat.size));
@@ -3480,7 +3659,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     }
   });
 
-  // 8. Texture Generator (Procedural PBR/Cartoon/Anime + True H+V Seamless + PNG/WebP)
+  // 8. Texture Generator (Offline Multi-Layer PBR + 6-8 Color Palette + Unity Maps)
   app.post('/api/texture/generate', async (req: Request, res: Response) => {
     const parsed = textureGenerateSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -3494,16 +3673,29 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         ...opts,
         resolution: opts.resolution as 512 | 1024 | 2048,
       });
+      const normalDataUrl = `data:image/png;base64,${result.normalPngBuffer.toString('base64')}`;
       res.json({
         albedoDataUrl: `data:${result.albedoMime};base64,${result.albedoBuffer.toString('base64')}`,
-        bumpDataUrl: `data:image/png;base64,${result.bumpPngBuffer.toString('base64')}`,
+        bumpDataUrl: normalDataUrl,
+        normalDataUrl,
         roughnessDataUrl: `data:image/png;base64,${result.roughnessPngBuffer.toString('base64')}`,
+        metallicDataUrl: `data:image/png;base64,${result.metallicPngBuffer.toString('base64')}`,
+        aoDataUrl: `data:image/png;base64,${result.aoPngBuffer.toString('base64')}`,
+        heightDataUrl: `data:image/png;base64,${result.heightPngBuffer.toString('base64')}`,
+        emissiveDataUrl: `data:image/png;base64,${result.emissivePngBuffer.toString('base64')}`,
+        hasEmissive: result.hasEmissive,
+        unityMetallicSmoothnessDataUrl: `data:image/png;base64,${result.unityMetallicSmoothnessPngBuffer.toString('base64')}`,
+        unityMaskMapDataUrl: `data:image/png;base64,${result.unityMaskMapPngBuffer.toString('base64')}`,
         width: result.width,
         height: result.height,
         format: opts.exportFormat,
         seamless: opts.seamless,
         style: opts.style,
+        normalFormat: result.normalFormat,
         promptNotes: result.promptNotes,
+        promptAnalysis: result.promptAnalysis,
+        layers: result.layers,
+        palette: result.palette,
         resolvedColors: result.resolvedColors,
       });
     } catch (err) {
@@ -3512,7 +3704,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     }
   });
 
-  // 10. Image-to-Seamless Texture Processor (4-Quadrant Toroidal Blending + Style Quantization)
+  // 10. Image-to-Seamless Texture Processor (4-Quadrant Toroidal Blending + Full Unity PBR Maps)
   app.post('/api/texture/from-image', upload.single('file'), async (req: Request, res: Response) => {
     const file = req.file;
     if (!file) {
@@ -3534,15 +3726,29 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         ...opts,
         resolution: opts.resolution as 512 | 1024 | 2048,
       });
+      const normalDataUrl = `data:image/png;base64,${result.normalPngBuffer.toString('base64')}`;
       res.json({
         albedoDataUrl: `data:${result.albedoMime};base64,${result.albedoBuffer.toString('base64')}`,
-        bumpDataUrl: `data:image/png;base64,${result.bumpPngBuffer.toString('base64')}`,
+        bumpDataUrl: normalDataUrl,
+        normalDataUrl,
         roughnessDataUrl: `data:image/png;base64,${result.roughnessPngBuffer.toString('base64')}`,
+        metallicDataUrl: `data:image/png;base64,${result.metallicPngBuffer.toString('base64')}`,
+        aoDataUrl: `data:image/png;base64,${result.aoPngBuffer.toString('base64')}`,
+        heightDataUrl: `data:image/png;base64,${result.heightPngBuffer.toString('base64')}`,
+        emissiveDataUrl: `data:image/png;base64,${result.emissivePngBuffer.toString('base64')}`,
+        hasEmissive: result.hasEmissive,
+        unityMetallicSmoothnessDataUrl: `data:image/png;base64,${result.unityMetallicSmoothnessPngBuffer.toString('base64')}`,
+        unityMaskMapDataUrl: `data:image/png;base64,${result.unityMaskMapPngBuffer.toString('base64')}`,
         width: result.width,
         height: result.height,
         format: opts.exportFormat,
         seamless: opts.seamless,
         style: opts.style,
+        normalFormat: result.normalFormat,
+        promptNotes: result.promptNotes,
+        promptAnalysis: result.promptAnalysis,
+        layers: result.layers,
+        palette: result.palette,
         resolvedColors: result.resolvedColors,
       });
     } catch (err) {
@@ -3552,7 +3758,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     }
   });
 
-  // 11. Texture Format Export (PNG / WebP Download via Sharp)
+  // 11. Texture Format Export (Single Channel PNG / WebP Download via Sharp)
   app.post('/api/texture/export', async (req: Request, res: Response) => {
     const parsed = textureExportSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -3582,6 +3788,25 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       res.send(outBuf);
     } catch (err) {
       res.status(500).json({error: err instanceof Error ? err.message : 'Textur-Export fehlgeschlagen.'});
+    }
+  });
+
+  // 12. Unity PBR Pack Export (.zip with Albedo, Normal, MetallicSmoothness / HDRP MaskMap, AO, Height, Emission + Setup Guide)
+  app.post('/api/texture/export-pack', async (req: Request, res: Response) => {
+    const parsed = texturePackExportSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({error: 'Ungültige Unity-Pack-Exportdaten.'});
+      return;
+    }
+    try {
+      const zipBuf = await buildUnityPbrPackZip(parsed.data);
+      const outName = sanitizeDownloadFilename(`${parsed.data.name}_${parsed.data.preset}`, 'zip');
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('X-Output-Size', String(zipBuf.length));
+      res.setHeader('Content-Disposition', `attachment; filename="${outName}"`);
+      res.send(zipBuf);
+    } catch (err) {
+      res.status(500).json({error: err instanceof Error ? err.message : 'Unity-Pack-Export fehlgeschlagen.'});
     }
   });
 

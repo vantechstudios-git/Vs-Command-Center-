@@ -11,6 +11,7 @@ export interface Pending3DTextureTransfer {
   albedoDataUrl: string;
   bumpDataUrl?: string;
   roughnessDataUrl?: string;
+  emissiveDataUrl?: string;
   seamless: boolean;
 }
 

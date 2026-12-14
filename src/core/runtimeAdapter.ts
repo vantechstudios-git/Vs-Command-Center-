@@ -10,6 +10,7 @@ import type {
   TextureFromImageOptions,
   TextureGenerateOptions,
   TextureGenerateResponse,
+  TexturePackExportRequest,
   TransferProgress,
   VideoEditProjectPayload,
   VideoUpscaleOptions,
@@ -86,6 +87,7 @@ export interface CommandCenterAdapter {
     webpQuality: number,
     filename: string,
   ): Promise<ProcessedFileResult>;
+  exportTexturePack(payload: TexturePackExportRequest): Promise<ProcessedFileResult>;
 }
 
 const DIRECT_MULTIPART_THRESHOLD_BYTES = 6 * 1024 * 1024; // 6 MiB — anything larger uses 8 MiB chunked upload
@@ -625,6 +627,10 @@ export class WebExpressAdapter implements CommandCenterAdapter {
     form.append('resolution', String(options.resolution));
     form.append('seamless', String(options.seamless));
     form.append('blendWidthPct', String(options.blendWidthPct));
+    if (options.normalFormat) form.append('normalFormat', options.normalFormat);
+    if (typeof options.normalStrength === 'number') {
+      form.append('normalStrength', String(options.normalStrength));
+    }
     form.append('exportFormat', options.exportFormat);
     form.append('webpQuality', String(options.webpQuality));
 
@@ -653,6 +659,24 @@ export class WebExpressAdapter implements CommandCenterAdapter {
     const outName = parseFilenameFromDisposition(
       res.headers.get('Content-Disposition'),
       `texture.${format}`,
+    );
+    const headerSize = Number(res.headers.get('X-Output-Size') || blob.size);
+    return {blob, filename: outName, outputSizeBytes: headerSize};
+  }
+
+  async exportTexturePack(payload: TexturePackExportRequest): Promise<ProcessedFileResult> {
+    const res = await fetch('/api/texture/export-pack', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      throw new Error(await parseErrorResponse(res, 'Unity PBR-Pack Export fehlgeschlagen'));
+    }
+    const blob = await res.blob();
+    const outName = parseFilenameFromDisposition(
+      res.headers.get('Content-Disposition'),
+      `${payload.name || 'material'}_unity_pbr.zip`,
     );
     const headerSize = Number(res.headers.get('X-Output-Size') || blob.size);
     return {blob, filename: outName, outputSizeBytes: headerSize};

@@ -918,6 +918,7 @@ export function ThreeDStudioTab() {
       albedoDataUrl: string;
       bumpDataUrl?: string;
       roughnessDataUrl?: string;
+      emissiveDataUrl?: string;
     }) => {
       await handleApplyMaterialPatch(
         {
@@ -925,6 +926,9 @@ export function ThreeDStudioTab() {
           albedoDataUrl: transfer.albedoDataUrl,
           ...(transfer.bumpDataUrl ? {bumpDataUrl: transfer.bumpDataUrl} : {}),
           ...(transfer.roughnessDataUrl ? {roughnessDataUrl: transfer.roughnessDataUrl} : {}),
+          ...(transfer.emissiveDataUrl
+            ? {emissiveDataUrl: transfer.emissiveDataUrl, emissive: '#ffffff', emissiveIntensity: 1.1}
+            : {}),
         },
         transfer.targetModel,
         '__all__',
